@@ -1,0 +1,125 @@
+#!/bin/sh
+# Cover the pinned 3.1 Pulse configuration with a generated RAM copy.
+set -eu
+root=${NLS_AUDIO_ROOT:-}
+run=$root/run/nls-audio/pulse
+target=$root/etc/pulse/default.pa
+pin=d86747bf9ef1bfae8676e8c26237d1dc4f276124bbb7dce04b59b63e031d5234
+locked=0
+starting=0
+
+fail() { echo "nls-audio Pulse: $*" >&2; return 1; }
+regular() { [ ! -L "$1" ] && [ -f "$1" ]; }
+profile=$(awk 'NF { if (++n != 1 || NF != 2) exit 1; product=$1; version=$2 }
+    END { if(n != 1) exit 1; print product ":" version }' "$root/etc/sw-versions") || exit 1
+case "$profile" in
+    NLS_eReader:3.0.1_build3486) exit 0;;
+    NLS_eReader:3.1.0_build4432) ;;
+    *) fail "unsupported firmware: $profile"; exit 1;;
+esac
+
+guard() {
+    for directory in "$root/etc" "$root/etc/pulse" "$root/run" "$root/run/nls-audio" "$run" "$run/stock" "$run/lock"; do
+        [ ! -L "$directory" ] || { fail "refusing symlink: $directory"; return 1; }
+        [ ! -e "$directory" ] || [ -d "$directory" ] || { fail "not a directory: $directory"; return 1; }
+    done
+    for file in "$target" "$run/mounted" "$run/default.pa" "$run/stock/default.pa" "$run/lock/pid"; do
+        [ ! -L "$file" ] || { fail "refusing symlink: $file"; return 1; }
+        [ ! -e "$file" ] || [ -f "$file" ] || { fail "not a regular file: $file"; return 1; }
+    done
+    for file in "$run/default.pa.new" "$run/stock/default.pa.new"; do
+        [ ! -e "$file" ] && [ ! -L "$file" ] || { fail "staging path exists: $file"; return 1; }
+    done
+}
+bound() {
+    # Inode identity proves the visible configuration is our source, even if
+    # somebody edited its contents. Contents alone never authorize unmount.
+    regular "$run/mounted" && regular "$run/default.pa" && regular "$target" && [ "$target" -ef "$run/default.pa" ]
+}
+mountpoint_active() {
+    [ -r "$root/proc/self/mountinfo" ] || { fail 'cannot inspect mount table'; return 2; }
+    awk -v target="$target" '$5 == target { found=1 } END { exit !found }' "$root/proc/self/mountinfo"
+}
+stock_check() {
+    regular "$1" || { fail 'stock configuration missing or symlink'; return 1; }
+    actual=$(sha256sum "$1") || return 1
+    [ "${actual%% *}" = "$pin" ] || { fail 'unsupported or changed stock configuration'; return 1; }
+}
+generate() {
+    sed 's/^load-module module-alsa-card device_id=0 use_ucm=true fragment_size=16384$/load-module module-alsa-card device_id=0 use_ucm=true fragments=4 fragment_size=2048/' "$1"
+}
+check() {
+    guard || return 1
+    regular "$target" || { fail 'configuration missing or symlink'; return 1; }
+    if bound; then
+        stock_check "$run/stock/default.pa" || return 1
+        generate "$run/stock/default.pa" | cmp -s - "$target" || { fail 'managed configuration changed'; return 1; }
+    else
+        active=0; mountpoint_active || active=$?
+        [ "$active" = 1 ] || { fail 'foreign configuration binding or mount inspection failed'; return 1; }
+        stock_check "$target" || return 1
+        if [ -e "$run/mounted" ]; then
+            stock_check "$run/stock/default.pa" || return 1
+        fi
+    fi
+}
+stop_internal() {
+    guard || return 1
+    [ -e "$run/mounted" ] || return 0
+    if bound; then
+        umount "$target" || { fail 'cannot unmount managed configuration; recovery state retained'; return 1; }
+    else
+        active=0; mountpoint_active || active=$?
+        [ "$active" = 1 ] && regular "$target" && cmp -s "$target" "$run/stock/default.pa" || {
+            fail 'configuration binding changed; refusing foreign unmount'; return 1;
+        }
+    fi
+    rm -f "$run/mounted" || return 1
+    cmp -s "$target" "$run/stock/default.pa" || { fail 'underlying configuration changed; left untouched'; return 1; }
+}
+cleanup() {
+    result=$?
+    trap - EXIT HUP INT TERM
+    set +e
+    if [ "$starting" = 1 ]; then stop_internal || result=1; fi
+    if [ "$locked" = 1 ]; then
+        rm -f "$run/default.pa.new" "$run/stock/default.pa.new" "$run/lock/pid"
+        rmdir "$run/lock" || result=1
+    fi
+    exit "$result"
+}
+lock() {
+    guard || return 1
+    mkdir -p "$run/stock" || return 1
+    chmod 700 "$run" "$run/stock" || return 1
+    if ! mkdir "$run/lock" 2>/dev/null; then
+        regular "$run/lock/pid" || { fail 'incomplete operation lock'; return 1; }
+        lock_pid=$(cat "$run/lock/pid") || return 1
+        case "$lock_pid" in ''|*[!0-9]*) fail 'invalid operation lock'; return 1;; esac
+        if kill -0 "$lock_pid" 2>/dev/null; then fail 'another Pulse configuration operation is active'; return 1; fi
+        rm -f "$run/lock/pid" && rmdir "$run/lock" && mkdir "$run/lock" || return 1
+    fi
+    locked=1
+    trap cleanup EXIT
+    trap 'exit 1' HUP INT TERM
+    printf '%s\n' "$$" > "$run/lock/pid" || return 1
+}
+start_internal() {
+    check || return 1
+    bound && return 0
+    stop_internal || return 1
+    cp -p "$target" "$run/stock/default.pa.new" && mv "$run/stock/default.pa.new" "$run/stock/default.pa" || return 1
+    generate "$run/stock/default.pa" > "$run/default.pa.new" || return 1
+    chmod 644 "$run/default.pa.new" && mv "$run/default.pa.new" "$run/default.pa" || return 1
+    starting=1
+    : > "$run/mounted" || return 1
+    mount --bind "$run/default.pa" "$target" || return 1
+    bound || { fail 'mount did not expose managed configuration'; return 1; }
+    starting=0
+}
+case "${1:-check}" in
+    check) check;;
+    start) lock; start_internal;;
+    stop) lock; stop_internal;;
+    *) echo 'Usage: pulse-config {check|start|stop}' >&2; exit 2;;
+esac

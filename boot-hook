@@ -1,0 +1,9 @@
+#!/bin/sh
+# Failed checks leave stock startup intact.
+case "$1" in
+    start|stop)
+        if [ -x /opt/bin/nls-audio ]; then
+            /opt/bin/nls-audio "$1" || logger -t nls-audio 'Audio inactive; stock boot continues'
+        fi;;
+esac
+exit 0

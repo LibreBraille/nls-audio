@@ -1,0 +1,4 @@
+b5dfa26d0b52bdece20c1552157f429fba127f61a0bd28b336007dd46691a96d  etc/init.d/S62apps
+f1737d8912db4367c478fbb0eda4045f41b524323eade9c18f21dc1f83853bc0  usr/lib/libBaseApp.so
+857d8bd56524b69944961d2e1722bc288fd7caf56a3c0b7c7986150dce570a1f  usr/lib/libhwcommon.so
+d5ac1637b189efc1f9e1e7bf2d370ff13b764e61804c75bee9ddfbbc4163b28f  usr/lib/libInputHandler.so

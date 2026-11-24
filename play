@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+root=${NLS_AUDIO_ROOT:-}
+if [ -x "$root/usr/bin/paplay" ] && [ -S "$root/tmp/pulse-socket" ]; then
+    [ "$#" -ge 3 ] && [ "$1" = -q ] && [ "$2" = -D ] && [ "$3" = nls_headphones ] || exit 2
+    shift 3
+    exec "$root/usr/bin/paplay" --server="unix:$root/tmp/pulse-socket" \
+        --device=alsa_output.0.HiFi__hw_0__sink --latency-msec=20 "$@"
+fi
+exec "$root/usr/bin/aplay" "$@"

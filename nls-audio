@@ -1,0 +1,233 @@
+#!/bin/sh
+set -eu
+root=${NLS_AUDIO_ROOT:-}
+lib=$root/opt/lib/nls-audio
+adapter=$lib/adapter-@VERSION@.so
+run=$root/run/nls-audio
+apps=$root/etc/init.d/S62apps
+hook=$root/etc/init.d/S61nls-audio
+mixer=$root/usr/bin/amixer
+control=$lib/control
+
+fail() { echo "nls-audio: $*" >&2; return 1; }
+
+check() {
+    (cd "$root/" && sha256sum -c "$lib/SHA256SUMS") || return 1
+    profile=$(awk 'NF { if (++n != 1 || NF != 2) exit 1; product=$1; version=$2 }
+        END { if(n != 1) exit 1; print product ":" version }' "$root/etc/sw-versions") || return 1
+    case "$profile" in
+        NLS_eReader:3.0.1_build3486) pins=$lib/firmware.sha256;;
+        NLS_eReader:3.1.0_build4432) pins=$lib/firmware-3.1.sha256;;
+        *) fail "unsupported NLS firmware: $profile"; return 1;;
+    esac
+    menu_pins=${pins%.sha256}-menus.sha256
+    if [ -f "$menu_pins" ] && [ ! -L "$menu_pins" ] &&
+       [ -f "$root/usr/lib/libBaseApp.so" ] && [ ! -L "$root/usr/lib/libBaseApp.so" ]; then
+        menu_hash=$(awk '$2 == "usr/lib/libBaseApp.so" && NF == 2 { hash=$1; count++ }
+            END { if(count != 1) exit 1; print hash }' "$menu_pins") || return 1
+        actual=$(sha256sum "$root/usr/lib/libBaseApp.so") || return 1
+        [ "${actual%% *}" != "$menu_hash" ] || pins=$menu_pins
+    fi
+    while read -r expected name; do
+        file=$root/$name
+        if [ "$name" = etc/init.d/S62apps ] && [ -f "$run/mounted" ]; then
+            cmp -s "$apps" "$run/apps-wrapper" || { fail 'startup binding changed'; return 1; }
+            file=$run/stock/S62apps
+        fi
+        actual=$(sha256sum "$file") || return 1
+        [ "${actual%% *}" = "$expected" ] || { fail "unsupported or changed firmware: $name"; return 1; }
+    done < "$pins"
+    for command in amixer aplay; do
+        [ -x "$root/usr/bin/$command" ] || { fail "missing stock $command"; return 1; }
+    done
+    "$lib/pulse-config" check || return 1
+}
+
+running() {
+    [ -f "$run/worker.pid" ] || return 1
+    pid=$(cat "$run/worker.pid")
+    case "$pid" in ''|*[!0-9]*) return 1;; esac
+    worker_path=$(readlink -f "$lib/worker") || return 1
+    executable=$(readlink "/proc/$pid/exe" 2>/dev/null) || return 1
+    case "$executable" in
+        "$worker_path"|"$worker_path (deleted)") kill -0 "$pid" 2>/dev/null;;
+        *) return 1;;
+    esac
+}
+
+save_control() {
+    value=$("$mixer" -c 0 cget "name=$2" | sed -n 's/^ *: values=//p')
+    [ -n "$value" ] || { fail "cannot read $2"; return 1; }
+    printf '%s\n' "$value" > "$run/$1"
+}
+
+restore_control() {
+    [ ! -f "$run/$1" ] || "$mixer" -q -c 0 cset "name=$2" "$(cat "$run/$1")"
+}
+
+stop() {
+    failed=0
+    if [ -f "$run/mounted" ]; then
+        if cmp -s "$apps" "$run/apps-wrapper" && umount "$apps"; then
+            rm -f "$run/mounted"
+        elif cmp -s "$apps" "$run/stock/S62apps"; then
+            # Startup was interrupted after recording intent, before mounting.
+            rm -f "$run/mounted"
+        else
+            fail 'could not restore startup binding; reboot before removing package' || :
+            failed=1
+        fi
+    fi
+    if running; then
+        kill "$pid"
+        count=0
+        while running && [ "$count" -lt 30 ]; do
+            sleep 0.1
+            count=$((count + 1))
+        done
+        if running; then fail 'worker did not stop'; return 1; fi
+    fi
+    "$lib/pulse-config" stop || failed=1
+    if [ -f "$run/audio-saved" ] && [ "${restarting:-0}" != 1 ]; then
+        restore_control volume 'Headphone Volume' || failed=1
+        restore_control switch 'Headphone Switch' || failed=1
+        restore_control left 'Mixout Left DAC Left Switch' || failed=1
+        restore_control right 'Mixout Right DAC Right Switch' || failed=1
+        [ "$failed" -ne 0 ] || rm -f "$run/audio-saved"
+    fi
+    rm -f "$run/worker.pid" "$run/capture.sock"
+    return "$failed"
+}
+
+start() {
+    check || return 1
+    if running && [ -f "$run/mounted" ]; then echo 'Audio already running'; return 0; fi
+    # An interrupted start is cleaned up before taking a new mixer snapshot.
+    stop || return 1
+    restarting=0
+    mkdir -p "$run/stock"
+    chmod 700 "$run"
+    cp -p "$apps" "$run/stock/S62apps"
+    if [ ! -f "$run/audio-saved" ]; then
+    save_control volume 'Headphone Volume' &&
+    save_control switch 'Headphone Switch' &&
+    save_control left 'Mixout Left DAC Left Switch' &&
+    save_control right 'Mixout Right DAC Right Switch' || return 1
+    touch "$run/audio-saved"
+    fi
+    trap 'stop || :' EXIT
+    trap 'exit 1' HUP INT TERM
+    "$lib/pulse-config" start || return 1
+    initial_volume=${NLS_AUDIO_INITIAL_VOLUME:-$("$control" get volume)}
+    case "$initial_volume" in ''|*[!0-9]*) fail 'invalid initial volume'; return 1;; esac
+    [ "$initial_volume" -le 57 ] || { fail 'invalid initial volume'; return 1; }
+    export NLS_AUDIO_INITIAL_VOLUME=$initial_volume
+    headphone_switch=on,on
+    [ "$initial_volume" != 0 ] || headphone_switch=off,off
+    if ! { "$mixer" -q -c 0 cset name='Headphone Volume' "$initial_volume,$initial_volume" &&
+           "$mixer" -q -c 0 cset name='Headphone Switch' "$headphone_switch" &&
+           "$mixer" -q -c 0 cset name='Mixout Left DAC Left Switch' on &&
+           "$mixer" -q -c 0 cset name='Mixout Right DAC Right Switch' on; }; then
+        stop; return 1
+    fi
+    speech_adapter=
+    if [ -x "$root/opt/bin/nls-speech" ]; then
+        speech_adapter=$("$root/opt/bin/nls-speech" preload 2>/dev/null) || speech_adapter=
+    fi
+    settings_adapter=
+    if [ -x "$root/opt/bin/enhanced-speech-settings" ]; then
+        settings_adapter=$("$root/opt/bin/enhanced-speech-settings" preload 2>/dev/null) || settings_adapter=
+    fi
+    (
+        unset LD_PRELOAD NLS_AUDIO_SYNTHESIZER
+        export ALSA_CONFIG_PATH="$lib/alsa.conf"
+        export NLS_AUDIO_AMIXER="$mixer"
+        if [ -n "$speech_adapter" ]; then
+            export NLS_AUDIO_SYNTHESIZER="$root/opt/lib/nls-speech/synthesize"
+            export NLS_SPEECH_NORMALIZER="$root/opt/lib/nls-speech/normalize"
+            export NLS_SPEECH_RUN="$root/run/nls-speech"
+            export NLS_SPEECH_ESPEAK="$root/usr/bin/espeak"
+        fi
+        export NLS_AUDIO_APLAY="$lib/play"
+        export NLS_AUDIO_BOUNDARY_WAV="$lib/boundary.wav"
+        export NLS_AUDIO_STEP_WAV="$lib/step.wav"
+        exec "$lib/worker" --speak "$run/capture.sock"
+    ) < /dev/null >> "$run/speech.log" 2>&1 &
+    started_pid=$!
+    if ! echo "$started_pid" > "$run/worker.pid"; then
+        kill "$started_pid" 2>/dev/null || :
+        wait "$started_pid" 2>/dev/null || :
+        return 1
+    fi
+    count=0
+    while [ ! -S "$run/capture.sock" ] && [ "$count" -lt 30 ]; do
+        # The new child may still be a shell before exec; its PID is ours.
+        if ! kill -0 "$started_pid" 2>/dev/null; then
+            fail 'audio worker exited' || :; stop; return 1
+        fi
+        sleep 0.1
+        count=$((count + 1))
+    done
+    if [ ! -S "$run/capture.sock" ]; then stop; fail 'audio worker timed out'; return 1; fi
+    preload=$adapter
+    [ -z "$speech_adapter" ] || preload=$speech_adapter:$adapter
+    [ -z "$settings_adapter" ] || preload=$preload:$settings_adapter
+    cat > "$run/apps-wrapper" <<EOF
+#!/bin/sh
+export NLS_AUDIO_CAPTURE_PROMPTS=1
+export NLS_AUDIO_CAPTURE_SOCKET="$run/capture.sock"
+export LD_PRELOAD="$preload\${LD_PRELOAD:+:\$LD_PRELOAD}"
+exec "$run/stock/S62apps" "\$@"
+EOF
+    chmod 755 "$run/apps-wrapper"
+    # Record intent first, so a later write failure cannot hide a live binding.
+    touch "$run/mounted"
+    if ! mount --bind "$run/apps-wrapper" "$apps"; then
+        rm -f "$run/mounted"
+        stop; return 1
+    fi
+    trap - EXIT HUP INT TERM
+    echo 'Audio ready; restart the reader to load it in all stock apps.'
+}
+
+case "${1:-status}" in
+    check) check;;
+    preload)
+        running || exit 1
+        check >&2
+        printf '%s\n' "$adapter";;
+    start) start;;
+    restart)
+        check
+        initial=$("$mixer" -c 0 cget 'name=Headphone Volume' | sed -n 's/^ *: values=//p')
+        initial=${initial%%,*}
+        case "$initial" in ''|*[!0-9]*) fail 'invalid current volume'; exit 1;; esac
+        [ "$initial" -le 57 ] || { fail 'invalid current volume'; exit 1; }
+        export NLS_AUDIO_INITIAL_VOLUME=$initial
+        restarting=1
+        stop
+        start;;
+    stop) stop;;
+    status)
+        if running; then echo 'Audio running'; else echo 'Audio stopped'; fi
+        if [ -f "$hook" ] && cmp -s "$hook" "$lib/boot-hook"; then
+            echo 'Startup enabled'
+        else echo 'Startup disabled'; fi;;
+    enable)
+        check
+        if [ -e "$hook" ] && ! cmp -s "$hook" "$lib/boot-hook"; then
+            fail 'startup hook path is already occupied'; exit 1
+        fi
+        cp "$lib/boot-hook" "$hook.new"
+        chmod 755 "$hook.new"
+        mv "$hook.new" "$hook"
+        echo 'Audio enabled for next boot';;
+    disable)
+        stop
+        if [ -e "$hook" ]; then
+            cmp -s "$hook" "$lib/boot-hook" || { fail 'startup hook changed; preserving it'; exit 1; }
+            rm "$hook"
+        fi
+        echo 'Audio disabled; reboot to unload the adapter from existing apps.';;
+    *) echo 'Usage: nls-audio {status|check|preload|start|stop|enable|disable}' >&2; exit 2;;
+esac
