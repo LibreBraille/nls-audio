@@ -1,0 +1,12 @@
+# Audio playback keys for the eReader (_NLSBR20) keymaps, on free chords.
+# firmware	keymap	context	create	command
+3.1.0	content_reader	ContentReaderBaseApp	0	<command id="PlayDocument" shortcut="Dots12489" label="Enter+F" />
+3.1.0	content_reader	ContentReaderBaseApp	0	<command id="StopPlayback" shortcut="Dots1489" label="Enter+C" />
+3.1.0	ui_toolbox	DocumentReaderPrompt	0	<command id="FastForwardSinglePress" shortcut="Advance" label=""/>
+3.1.0	ui_toolbox	DocumentReaderPrompt	0	<command id="RewindSinglePress" shortcut="Back" label=""/>
+3.1.0	ui_toolbox	DocumentReaderPrompt	0	<command id="FastForwardHold" shortcut="Advance" label="" state="held"/>
+3.1.0	ui_toolbox	DocumentReaderPrompt	0	<command id="RewindHold" shortcut="Back" label="" state="held"/>
+3.1.0	ui_toolbox	DocumentReaderPrompt	0	<command id="FastForwardHoldRelease" shortcut="Advance" label="" state="held-release"/>
+3.1.0	ui_toolbox	DocumentReaderPrompt	0	<command id="RewindHoldRelease" shortcut="Back" label="" state="held-release"/>
+3.1.0	ui_toolbox	DocumentReaderPrompt	0	<command id="LoopModeMenu" shortcut="Dots23569" label="Space+Dots2356"/>
+3.1.0	ui_toolbox	AudioPlayingContainer	1	<command id="PlayPause" shortcut="Dots12489" label="Enter+F" />

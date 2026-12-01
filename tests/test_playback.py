@@ -36,12 +36,12 @@ class PlaybackTests(unittest.TestCase):
                                 env=self.env, capture_output=True, check=True)
         return json.loads(result.stdout)
 
-    def test_stream_uses_pulse_when_it_manages_the_card(self):
+    def test_stream_uses_pulse_default_sink_when_it_manages_the_card(self):
         self.pulse_socket()
         executable, args, data = self.play()
         self.assertEqual(Path(executable).name, 'paplay')
         self.assertIn('--server=unix:' + str(self.root / 'tmp/pulse-socket'), args)
-        self.assertIn('--device=alsa_output.0.HiFi__hw_0__sink', args)
+        self.assertFalse([arg for arg in args if arg.startswith('--device')])
         self.assertIn('--latency-msec=20', args)
         self.assertEqual(data, b'wave bytes'.hex())
 

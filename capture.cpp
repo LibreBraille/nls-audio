@@ -121,6 +121,26 @@ extern "C" bool base_key(void *app, const void *event) {
     return original ? original(app, event) : false;
 }
 
+#ifdef NLS_AUDIO_ONLY
+// The firmware gives the eReader (model 5) no audio. 3.1's audio server plays
+// to the headset and Bluetooth, so report audio in every process with the
+// audio client, the server included: its hasActiveOutput then answers from the
+// active device, and the apps offer audiobooks and Bluetooth audio pairing.
+// 3.0.1 has no audio client and keeps the stock answer.
+extern "C" bool has_audio(const void *) asm("_ZNK12Capabilities8hasAudioEv");
+extern "C" bool has_audio(const void *capabilities) {
+    const int saved_errno = errno;
+    static const bool audio_client =
+        dlsym(RTLD_DEFAULT, "_ZN14libaudioclient20DBusAudioServerProxy15hasActiveOutputEv") != nullptr;
+    using Query = bool (*)(const void *);
+    const auto original = audio_client ? nullptr :
+        reinterpret_cast<Query>(dlsym(RTLD_NEXT, "_ZNK12Capabilities8hasAudioEv"));
+    errno = saved_errno;
+    if (audio_client) return true;
+    return original ? original(capabilities) : false;
+}
+#endif
+
 #ifndef NLS_AUDIO_ONLY
 // Private editor ABI is pinned by nls-editor-runtime. The donor password / 
 // suppress-spoken-input flag is self+0x70, traced from LoginWindow password
