@@ -258,6 +258,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && std::string(argv[1]).find("key-") == 0) {
         const std::string key(argv[1]);
         const unsigned value = key.find("key-rate-up") == 0 ? 0xf890 : key == "key-rate-down" ? 0xf882 :
+            key == "key-stop-speech" ? 0xf8c0 :
             key == "key-volume-down" ? 114 : key == "key-other" ? 116 : 115;
         const int state = key.find("release") != std::string::npos ? 3 : key.find("held") != std::string::npos ? 2 : -1;
         const bool handled = key_from_firmware(value, key == "key-character", state);
@@ -519,6 +520,11 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(self.receive(), (9, 0, 'rate-up'))
         self.run_driver('key-rate-down', expected=10)
         self.assertEqual(self.receive(), (9, 0, 'rate-down'))
+
+    def test_stop_speech_key_stops_every_queue_without_firmware_speech(self):
+        self.run_driver('key-stop-speech', expected=10)
+        packet = self.listener.recv(8192)
+        self.assertEqual(packet[:8], b'NLA1\x0e\x00\xff\x00')
 
     def test_rate_hold_and_release_do_not_apply_an_extra_step(self):
         self.run_driver('key-rate-up-held')

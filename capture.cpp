@@ -65,6 +65,33 @@ static bool capture(unsigned char kind, const char *text, std::size_t size,
 }
 
 #ifndef NLS_AUDIO_ONLY
+// Kind 14 stops the worker's queues; byte 6 255 is every queue.
+static bool stop_speech() noexcept {
+    const int saved_errno = errno;
+    const char *path = std::getenv("NLS_AUDIO_CAPTURE_SOCKET");
+    if (!path || !*path) path = "/run/nls-audio/capture.sock";
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    const std::size_t path_size = strnlen(path, sizeof(address.sun_path));
+    bool delivered = false;
+    if (path_size < sizeof(address.sun_path)) {
+        std::memcpy(address.sun_path, path, path_size + 1);
+        const int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (fd >= 0) {
+            unsigned char packet[12] = {'N', 'L', 'A', '1', 14, 0, 255, 0};
+            delivered = sendto(fd, packet, sizeof packet, MSG_DONTWAIT | MSG_NOSIGNAL,
+                               reinterpret_cast<const sockaddr *>(&address),
+                               offsetof(sockaddr_un, sun_path) + path_size + 1) == sizeof packet;
+            close(fd);
+        }
+    }
+    errno = saved_errno;
+    return delivered;
+}
+static bool firmware_speaks() noexcept;
+#endif
+
+#ifndef NLS_AUDIO_ONLY
 static bool capture_character(unsigned char kind, wchar_t character) noexcept {
     const auto value = static_cast<std::uint32_t>(character);
     if (!value || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff)) return false;
@@ -108,6 +135,9 @@ extern "C" bool base_key(void *app, const void *event) {
         if (state && state(event) == -1) {
             if (key == 0xf890 && capture(9, "rate-up", 7)) return true;
             if (key == 0xf882 && capture(9, "rate-down", 9)) return true;
+            // StopTTS (Enter+Backspace) where the firmware has no speech of
+            // its own to stop (3.0.1): stop every queue in the worker.
+            if (key == 0xf8c0 && !firmware_speaks() && stop_speech()) return true;
         }
 #else
         // Physical volume is adjusted once by evdev in the worker. Handling
