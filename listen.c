@@ -48,6 +48,9 @@ static void boundary_beep(void);
 struct item { struct item *next; unsigned pid, connection, sequence; size_t size; unsigned char text[]; };
 static struct item *queued[QUEUES], *current;
 static int current_priority = -1, feedback, events = -1, state = -1;
+/* An app's event socket: client-PID beside the worker's socket. (Not an
+ * abstract name: those do not cross network namespaces.) */
+static char socket_dir[sizeof ((struct sockaddr_un *)0)->sun_path];
 static struct sockaddr_un subscribers[16];
 static socklen_t subscriber_sizes[16];
 static unsigned subscriber_count;
@@ -251,6 +254,11 @@ static void notify_done(int priority) {
         if (sendto(events, packet, sizeof packet, MSG_DONTWAIT | MSG_NOSIGNAL,
                    (struct sockaddr *)&subscribers[i], subscriber_sizes[i]) < 0 &&
             (errno == ECONNREFUSED || errno == ENOENT || errno == ENOTCONN)) {
+            // A gone app's own socket file (client-PID beside ours) is removed.
+            const size_t dir = strlen(socket_dir);
+            if (errno == ECONNREFUSED && dir && !strncmp(subscribers[i].sun_path, socket_dir, dir) &&
+                !strncmp(subscribers[i].sun_path + dir, "client-", 7))
+                unlink(subscribers[i].sun_path);
             subscribers[i] = subscribers[--subscriber_count];
             subscriber_sizes[i] = subscriber_sizes[subscriber_count];
             continue;
@@ -275,6 +283,11 @@ static void subscribe(const unsigned char *name, size_t size) {
     subscriber_sizes[subscriber_count++] = length;
 }
 
+static int client_path(char *path, size_t size, unsigned pid) {
+    const int length = snprintf(path, size, "%sclient-%u", socket_dir, pid);
+    return length < 0 || (size_t)length >= size ? -1 : 0;
+}
+
 static void chunk_event(const struct item *item, int dropped) {
     if (!item->connection) return;
     unsigned char packet[21] = {'N', 'L', 'A', '1', 17, 0, (unsigned char)dropped, 0};
@@ -283,9 +296,10 @@ static void chunk_event(const struct item *item, int dropped) {
         packet[16 + i] = (unsigned char)(item->sequence >> (8 * i));
     }
     struct sockaddr_un address = { .sun_family = AF_UNIX };
-    const int length = snprintf(address.sun_path + 1, sizeof address.sun_path - 1, "nls-speech-%u", item->pid);
-    sendto(events, packet, 20, MSG_DONTWAIT | MSG_NOSIGNAL, (struct sockaddr *)&address,
-           (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + (size_t)length));
+    if (client_path(address.sun_path, sizeof address.sun_path, item->pid) < 0) return;
+    if (sendto(events, packet, 20, MSG_DONTWAIT | MSG_NOSIGNAL, (struct sockaddr *)&address,
+               (socklen_t)sizeof address) < 0 && errno == ECONNREFUSED)
+        unlink(address.sun_path);   // its app is gone
 }
 
 static void drop(struct item *item) { chunk_event(item, 1); free(item); }
@@ -538,6 +552,7 @@ int main(int argc, char **argv) {
         sigemptyset(&child_action.sa_mask);
         sigaction(SIGCHLD, &child_action, NULL);
         const char *slash = strrchr(path, '/');
+        if (slash && (size_t)(slash - path) + 1 < sizeof socket_dir) memcpy(socket_dir, path, (size_t)(slash - path) + 1);
         if (slash && (size_t)(slash - path) + 8 < sizeof state_path) {
             memcpy(state_path, path, (size_t)(slash - path) + 1);
             strcpy(state_path + (slash - path) + 1, "queues");
