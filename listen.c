@@ -23,11 +23,34 @@
 
 static volatile sig_atomic_t stopping;
 static void stop(int signal_number) { (void)signal_number; stopping = 1; }
+static int wake[2] = {-1, -1};
+static char state_path[sizeof ((struct sockaddr_un *)0)->sun_path];
+static void child_exited(int signal_number) {
+    (void)signal_number;
+    const int saved_errno = errno;
+    if (wake[1] >= 0) (void)!write(wake[1], "c", 1);
+    errno = saved_errno;
+}
 static pid_t speaker;
 static int volume = 32;
 static np_preferences preferences;
 static void speak(const unsigned char *text, size_t size, int with_blip);
 static void boundary_beep(void);
+
+/* The firmware's speech queues: one per priority, 0 most important, shared
+ * by every app. An interrupting phrase clears its own queue; a more important
+ * queue cuts off a less important one, which says its phrase again after. A
+ * queue that drains is reported to the apps that subscribed, and the state
+ * file holds one byte per queue ('1' busy) for their queueIsEmpty. */
+#define QUEUES 5
+struct item { struct item *next; size_t size; unsigned char text[]; };
+static struct item *queued[QUEUES], *current;
+static int current_priority = -1, feedback, events = -1, state = -1;
+static struct sockaddr_un subscribers[16];
+static socklen_t subscriber_sizes[16];
+static unsigned subscriber_count;
+static void stop_queues(unsigned which);
+static void feedback_interrupt(void);
 
 static void announce_volume(int delta) {
     if (!headphones_connected()) return;
@@ -109,13 +132,13 @@ static void stop_speech(void) {
     if (speaker <= 0) return;
     kill(-speaker, SIGTERM);
     while (waitpid(speaker, NULL, 0) < 0 && errno == EINTR) {}
-    speaker = 0;
+    speaker = 0; feedback = 0;
 }
 
 static void reload_settings(void) {
     np_preferences changed;
     if (np_load(&changed) < 0) { perror("reload settings"); return; }
-    if (preferences.value[NP_ENABLED] && !changed.value[NP_ENABLED]) stop_speech();
+    if (preferences.value[NP_ENABLED] && !changed.value[NP_ENABLED]) { preferences = changed; stop_queues(255); stop_speech(); }
     if (changed.value[NP_VOLUME] != volume) (void)apply_volume(changed.value[NP_VOLUME]);
     preferences = changed;
 }
@@ -132,7 +155,7 @@ static void play_file_child(const char *setting, const char *fallback) {
 }
 
 static void boundary_beep(void) {
-    stop_speech();
+    feedback_interrupt();
     pp_ensure();
     const pid_t child = fork();
     if (child == 0) {
@@ -143,18 +166,23 @@ static void boundary_beep(void) {
     }
     if (child < 0) { perror("boundary fork"); return; }
     setpgid(child, child);
-    speaker = child;
+    speaker = child; feedback = 1;
 }
 
-static void speak(const unsigned char *text, size_t size, int with_blip) {
-    if (!size) return;
+static int can_speak(size_t size, int with_blip) {
     const char *backend = getenv("NLS_AUDIO_SYNTHESIZER");
     if (!preferences.value[NP_ENABLED]) backend = NULL;
-    if ((!backend || !*backend) && !with_blip) return;
-    stop_speech();
+    return size && ((backend && *backend) || with_blip);
+}
+
+/* Starts one phrase's synthesis and playback; returns its process group. */
+static pid_t start_speaker(const unsigned char *text, size_t size, int with_blip) {
+    if (!can_speak(size, with_blip)) return 0;
+    const char *backend = getenv("NLS_AUDIO_SYNTHESIZER");
+    if (!preferences.value[NP_ENABLED]) backend = NULL;
     pp_ensure();
     int input[2];
-    if (pipe(input) < 0) { perror("speech input pipe"); return; }
+    if (pipe(input) < 0) { perror("speech input pipe"); return 0; }
     const pid_t child = fork();
     if (child == 0) {
         setpgid(0, 0);
@@ -193,16 +221,132 @@ static void speak(const unsigned char *text, size_t size, int with_blip) {
         perror("aplay"); _exit(127);
     }
     close(input[0]);
-    if (child < 0) { perror("speech fork"); close(input[1]); return; }
+    if (child < 0) { perror("speech fork"); close(input[1]); return 0; }
     setpgid(child, child);
-    speaker = child;
-    // The bounded packet fits in an empty pipe; text is never a shell command.
+    // Text is never a shell command. A long phrase may not fit in the pipe;
+    // a stopped engine's closed pipe ends the write (SIGPIPE is ignored).
     while (size && !stopping) {
         const ssize_t sent = write(input[1], text, size);
         if (sent < 0) { if (errno == EINTR) continue; break; }
         text += sent; size -= (size_t)sent;
     }
     close(input[1]);
+    return child;
+}
+
+static void publish_state(void) {
+    if (state < 0) return;
+    char busy[QUEUES];
+    for (int p = 0; p < QUEUES; ++p) busy[p] = queued[p] || current_priority == p ? '1' : '0';
+    if (pwrite(state, busy, sizeof busy, 0) != (ssize_t)sizeof busy) perror("queue state");
+}
+
+static void notify_done(int priority) {
+    unsigned char packet[12] = {'N', 'L', 'A', '1', 15, 0, (unsigned char)priority, 0};
+    for (unsigned i = 0; i < subscriber_count;) {
+        if (sendto(events, packet, sizeof packet, MSG_DONTWAIT | MSG_NOSIGNAL,
+                   (struct sockaddr *)&subscribers[i], subscriber_sizes[i]) < 0 &&
+            (errno == ECONNREFUSED || errno == ENOENT || errno == ENOTCONN)) {
+            subscribers[i] = subscribers[--subscriber_count];
+            subscriber_sizes[i] = subscriber_sizes[subscriber_count];
+            continue;
+        }
+        ++i;
+    }
+}
+
+static void subscribe(const unsigned char *name, size_t size) {
+    if (!size || size >= sizeof subscribers[0].sun_path) return;
+    struct sockaddr_un address = { .sun_family = AF_UNIX };
+    memcpy(address.sun_path, name, size);
+    const socklen_t length = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + size);
+    for (unsigned i = 0; i < subscriber_count; ++i)
+        if (subscriber_sizes[i] == length && !memcmp(&subscribers[i], &address, length)) return;
+    if (subscriber_count == sizeof subscribers / sizeof subscribers[0]) {
+        memmove(subscribers, subscribers + 1, sizeof subscribers - sizeof subscribers[0]);
+        memmove(subscriber_sizes, subscriber_sizes + 1, sizeof subscriber_sizes - sizeof subscriber_sizes[0]);
+        --subscriber_count;
+    }
+    subscribers[subscriber_count] = address;
+    subscriber_sizes[subscriber_count++] = length;
+}
+
+static void clear_queue(int priority) {
+    while (queued[priority]) { struct item *next = queued[priority]->next; free(queued[priority]); queued[priority] = next; }
+}
+
+static void schedule(void) {
+    int best = 0;
+    while (best < QUEUES && !queued[best]) ++best;
+    if (current) {
+        if (best >= current_priority) return;
+        // More important speech cuts this phrase off; it is said again after.
+        stop_speech();
+        current->next = queued[current_priority]; queued[current_priority] = current;
+        current = NULL; current_priority = -1;
+    }
+    if (feedback && speaker > 0) return;
+    while (best < QUEUES) {
+        current = queued[best]; queued[best] = current->next; current->next = NULL;
+        current_priority = best;
+        speaker = start_speaker(current->text, current->size, 0);
+        if (speaker > 0) break;
+        free(current); current = NULL; current_priority = -1;
+        if (!queued[best]) notify_done(best);
+        while (best < QUEUES && !queued[best]) ++best;
+    }
+    publish_state();
+}
+
+/* The current phrase ended, by finishing or by being stopped. */
+static void finish_current(void) {
+    if (!current) return;
+    const int priority = current_priority;
+    free(current); current = NULL; current_priority = -1;
+    if (!queued[priority]) notify_done(priority);
+}
+
+static void enqueue(int priority, int flush, const unsigned char *text, size_t size) {
+    if (flush) {
+        clear_queue(priority);
+        if (current_priority == priority) { stop_speech(); finish_current(); }
+    }
+    unsigned count = 0;
+    for (struct item *i = queued[priority]; i; i = i->next) ++count;
+    if (count >= 64 || !size) { schedule(); return; }
+    struct item *item = malloc(sizeof *item + size);
+    if (!item) { perror("queue phrase"); schedule(); return; }
+    item->next = NULL; item->size = size; memcpy(item->text, text, size);
+    struct item **tail = &queued[priority];
+    while (*tail) tail = &(*tail)->next;
+    *tail = item;
+    schedule();
+}
+
+/* stopQueue(p), or every queue (255) or the applications' queues 1-3 (254). */
+static void stop_queues(unsigned which) {
+    for (int p = 0; p < QUEUES; ++p) {
+        if (which < QUEUES ? (unsigned)p != which : which == 254 && (p < 1 || p > 3)) continue;
+        const int busy = queued[p] || current_priority == p;
+        clear_queue(p);
+        if (current_priority == p) { stop_speech(); free(current); current = NULL; current_priority = -1; }
+        if (busy) notify_done(p);
+    }
+    schedule();
+}
+
+/* Volume and rate feedback cut queued speech off, like the firmware's own. */
+static void feedback_interrupt(void) {
+    stop_speech();
+    finish_current();
+    publish_state();
+}
+
+static void speak(const unsigned char *text, size_t size, int with_blip) {
+    if (!can_speak(size, with_blip)) return;
+    feedback_interrupt();
+    speaker = start_speaker(text, size, with_blip);
+    feedback = speaker > 0;
 }
 
 static void change_rate(const char *command) {
@@ -220,7 +364,7 @@ static void change_rate(const char *command) {
     int status = 0;
     while (waitpid(control, &status, 0) < 0 && errno == EINTR) {}
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return;
-    stop_speech();
+    feedback_interrupt();
     const int connected = headphones_connected();
     if (!connected || !preferences.value[NP_ENABLED]) return;
     pp_ensure();
@@ -251,7 +395,7 @@ static void change_rate(const char *command) {
     }
     if (child < 0) { perror("rate fork"); return; }
     setpgid(child, child);
-    speaker = child;
+    speaker = child; feedback = 1;
 }
 
 int main(int argc, char **argv) {
@@ -285,6 +429,23 @@ int main(int argc, char **argv) {
     sigaction(SIGINT, &action, NULL);
     sigaction(SIGTERM, &action, NULL);
     signal(SIGPIPE, SIG_IGN);
+    events = fd;
+    if (speaking) {
+        // Phrases end in their own process; a SIGCHLD wakes the loop for the next.
+        if (pipe2(wake, O_CLOEXEC | O_NONBLOCK) < 0) { perror("wake pipe"); close(fd); unlink(path); return 1; }
+        struct sigaction child_action = { .sa_handler = child_exited, .sa_flags = SA_NOCLDSTOP | SA_RESTART };
+        sigemptyset(&child_action.sa_mask);
+        sigaction(SIGCHLD, &child_action, NULL);
+        const char *slash = strrchr(path, '/');
+        if (slash && (size_t)(slash - path) + 8 < sizeof state_path) {
+            memcpy(state_path, path, (size_t)(slash - path) + 1);
+            strcpy(state_path + (slash - path) + 1, "queues");
+            state = open(state_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            if (state < 0) perror("queue state");
+            fchmod(state, 0644);
+            publish_state();
+        }
+    }
     const int keys = speaking ? volume_keys() : -1;
     int held = 0;
     long long repeat_at = 0;
@@ -292,7 +453,7 @@ int main(int argc, char **argv) {
     ssize_t previous_size = 0;
     long long previous_at = 0;
     while (!stopping) {
-        struct pollfd sources[2] = {{fd, POLLIN, 0}, {keys, POLLIN, 0}};
+        struct pollfd sources[3] = {{fd, POLLIN, 0}, {keys, POLLIN, 0}, {wake[0], POLLIN, 0}};
         // Notifications are a fast path: a nonblocking sender may encounter
         // a full capture queue. Durable preferences remain authoritative even
         // when that packet is dropped or no further text arrives.
@@ -302,9 +463,18 @@ int main(int argc, char **argv) {
             const int repeat_timeout = remaining > 0 ? (int)remaining : 0;
             if (timeout < 0 || repeat_timeout < timeout) timeout = repeat_timeout;
         }
-        if (poll(sources, 2, timeout) < 0) {
+        if (poll(sources, 3, timeout) < 0) {
             if (errno == EINTR) continue;
             perror("audio poll"); break;
+        }
+        if (sources[2].revents & POLLIN) {
+            char drained[64];
+            while (read(wake[0], drained, sizeof drained) > 0) {}
+        }
+        if (speaker > 0 && waitpid(speaker, NULL, WNOHANG) == speaker) {
+            speaker = 0;
+            if (feedback) feedback = 0; else finish_current();
+            schedule();
         }
         if (speaking) reload_settings();
         if (sources[1].revents & POLLIN) {
@@ -326,10 +496,21 @@ int main(int argc, char **argv) {
             repeat_at = milliseconds() + 100;
         }
         if (!(sources[0].revents & POLLIN)) continue;
-        unsigned char packet[4109];
+        static unsigned char packet[65549];
         const ssize_t size = recv(fd, packet, sizeof packet, 0);
         if (size < 0) { if (errno == EINTR) continue; perror("recv"); break; }
-        if (size < 12 || size > 4108 || memcmp(packet, "NLA1", 4) != 0) continue;
+        if (size < 12 || size > 65548 || memcmp(packet, "NLA1", 4) != 0) continue;
+        if (speaking && packet[4] >= 12 && packet[4] <= 14) {
+            // 12: a phrase the firmware queued (byte 6 its priority, flags bit
+            // 2 interrupt); 13: subscribe the sender's socket named by the
+            // text to queue events; 14: stop queue byte 6.
+            if (packet[4] == 12 && preferences.value[NP_ENABLED])
+                enqueue(packet[6] < QUEUES ? packet[6] : 3, packet[5] & 2, packet + 12, (size_t)size - 12);
+            if (packet[4] == 13) subscribe(packet + 12, (size_t)size - 12);
+            if (packet[4] == 14) stop_queues(packet[6]);
+            continue;
+        }
+        if (size > 4108) continue;
         if (speaking) {
             if (packet[4] == 11) {
                 if (size == 27 && memcmp(packet + 12, "reload-settings", 15) == 0) reload_settings();
@@ -354,7 +535,8 @@ int main(int argc, char **argv) {
                 memcpy(previous, packet, size);
                 previous_size = size;
                 previous_at = now;
-                speak(packet + 12, (size_t)size - 12, 0);
+                // Captured speech interrupts what is being said.
+                enqueue(3, 1, packet + 12, (size_t)size - 12);
             }
             continue;
         }
@@ -372,8 +554,11 @@ int main(int argc, char **argv) {
         fflush(stdout);
     }
     stop_speech();
+    for (int p = 0; p < QUEUES; ++p) clear_queue(p);
+    free(current);
     pp_stop();
     if (keys >= 0) close(keys);
+    if (state >= 0) { close(state); unlink(state_path); }
     close(fd);
     unlink(path);
     return 0;

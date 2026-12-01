@@ -287,39 +287,75 @@ extern "C" bool prompt_focus(void *prompt) {
     extern "C" void name args noexcept asm(symbol); \
     extern "C" void name args noexcept
 
-EXPORT(phrase, "_ZN9Displayer11speakPhraseERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEbbS7_j",
-       (void *, const std::string &text, bool announce, bool flush,
-        const std::string &, unsigned)) {
+// nls-speech's audio client part (audioclient.cpp, beside this file in the
+// speech adapter) takes 3.1's own speech requests. Then the firmware decides
+// what to say: these hooks pass its speech calls on instead of capturing.
+static bool firmware_speaks() noexcept {
+    const int saved_errno = errno;
+    static const bool speaks = dlsym(RTLD_DEFAULT, "nls_speech_firmware_speech") &&
+        dlsym(RTLD_DEFAULT, "_ZN14libaudioclient20DBusAudioServerProxy9playMixedENS_15MessagePriorityERKSt6vectorIhSaIhEERKb");
+    errno = saved_errno;
+    return speaks;
+}
+template <typename... Args>
+static bool forwarded(const char *symbol, Args... args) noexcept {
+    if (!firmware_speaks()) return false;
+    const int saved_errno = errno;
+    using Original = void (*)(Args...);
+    const auto original = reinterpret_cast<Original>(dlsym(RTLD_NEXT, symbol));
+    errno = saved_errno;
+    if (original) original(args...);
+    return true;
+}
+#define PHRASE_SYMBOL "_ZN9Displayer11speakPhraseERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEbbS7_j"
+#define CHARACTER_SYMBOL "_ZN9Displayer9speakCharEwbRKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEb"
+#define NAVIGATION_SYMBOL "_ZN9Displayer14navigationEchoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEbb"
+#define PAN_SYMBOL "_ZN9Displayer8speakPanERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"
+#define ROUTING_SYMBOL "_ZN9Displayer16speakRoutingWordERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"
+#define KEYBOARD_SYMBOL "_ZN9Displayer12keyboardEchoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"
+#define DELETION_SYMBOL "_ZN9Displayer10echoDeleteERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"
+#define AUDIO_LABEL_SYMBOL "_ZN9Displayer14playAudioLabelERK7HWLabelb"
+#define PRIORITY_AUDIO_LABEL_SYMBOL "_ZN9Displayer14playAudioLabelEN14libaudioclient15MessagePriorityERK7HWLabelb"
+#define NAVIGATION_31_SYMBOL "_ZN9Displayer14navigationEchoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEbbb"
+
+EXPORT(phrase, PHRASE_SYMBOL,
+       (void *self, const std::string &text, bool announce, bool flush,
+        const std::string &voice, unsigned id)) {
+    if (forwarded<void *, const std::string &, bool, bool, const std::string &, unsigned>(
+            PHRASE_SYMBOL, self, text, announce, flush, voice, id)) return;
     capture(1, text.data(), text.size(), (announce ? 1 : 0) | (flush ? 2 : 0));
 }
 
-EXPORT(character, "_ZN9Displayer9speakCharEwbRKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEb",
-       (void *, wchar_t character, bool, const std::string &, bool)) {
+EXPORT(character, CHARACTER_SYMBOL,
+       (void *self, wchar_t character, bool announce, const std::string &voice, bool flush)) {
+    if (forwarded<void *, wchar_t, bool, const std::string &, bool>(
+            CHARACTER_SYMBOL, self, character, announce, voice, flush)) return;
     (void)capture_character(2, character);
 }
 
-EXPORT(navigation, "_ZN9Displayer14navigationEchoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEbb",
-       (void *, const std::string &text, bool, bool)) {
+EXPORT(navigation, NAVIGATION_SYMBOL,
+       (void *self, const std::string &text, bool first, bool second)) {
+    if (forwarded<void *, const std::string &, bool, bool>(NAVIGATION_SYMBOL, self, text, first, second)) return;
     capture(3, text.data(), text.size());
 }
 
-EXPORT(pan, "_ZN9Displayer8speakPanERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE",
-       (void *, const std::string &text)) {
+EXPORT(pan, PAN_SYMBOL, (void *self, const std::string &text)) {
+    if (forwarded<void *, const std::string &>(PAN_SYMBOL, self, text)) return;
     capture(4, text.data(), text.size());
 }
 
-EXPORT(routing, "_ZN9Displayer16speakRoutingWordERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE",
-       (void *, const std::string &text)) {
+EXPORT(routing, ROUTING_SYMBOL, (void *self, const std::string &text)) {
+    if (forwarded<void *, const std::string &>(ROUTING_SYMBOL, self, text)) return;
     capture(5, text.data(), text.size());
 }
 
-EXPORT(keyboard, "_ZN9Displayer12keyboardEchoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE",
-       (void *, const std::string &text)) {
+EXPORT(keyboard, KEYBOARD_SYMBOL, (void *self, const std::string &text)) {
+    if (forwarded<void *, const std::string &>(KEYBOARD_SYMBOL, self, text)) return;
     capture(6, text.data(), text.size());
 }
 
-EXPORT(deletion, "_ZN9Displayer10echoDeleteERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE",
-       (void *, const std::string &text)) {
+EXPORT(deletion, DELETION_SYMBOL, (void *self, const std::string &text)) {
+    if (forwarded<void *, const std::string &>(DELETION_SYMBOL, self, text)) return;
     capture(7, text.data(), text.size());
 }
 
@@ -342,21 +378,24 @@ static void capture_hw_label(const void *label, bool flush) noexcept {
 // In 3.1 these replace speakPhrase/speakChar, including labels containing a
 // single Unicode character. Neither overload forwards to native audio after
 // capture, so a call through the default-priority overload is delivered once.
-EXPORT(audio_label, "_ZN9Displayer14playAudioLabelERK7HWLabelb",
-       (void *, const void *label, bool flush)) {
+EXPORT(audio_label, AUDIO_LABEL_SYMBOL, (void *self, const void *label, bool flush)) {
+    if (forwarded<void *, const void *, bool>(AUDIO_LABEL_SYMBOL, self, label, flush)) return;
     capture_hw_label(label, flush);
 }
-EXPORT(priority_audio_label, "_ZN9Displayer14playAudioLabelEN14libaudioclient15MessagePriorityERK7HWLabelb",
-       (void *, int, const void *label, bool flush)) {
+EXPORT(priority_audio_label, PRIORITY_AUDIO_LABEL_SYMBOL,
+       (void *self, int priority, const void *label, bool flush)) {
+    if (forwarded<void *, int, const void *, bool>(PRIORITY_AUDIO_LABEL_SYMBOL, self, priority, label, flush)) return;
     capture_hw_label(label, flush);
 }
-EXPORT(navigation_31, "_ZN9Displayer14navigationEchoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEbbb",
-       (void *, const std::string &text, bool, bool, bool)) {
+EXPORT(navigation_31, NAVIGATION_31_SYMBOL,
+       (void *self, const std::string &text, bool first, bool second, bool third)) {
+    if (forwarded<void *, const std::string &, bool, bool, bool>(
+            NAVIGATION_31_SYMBOL, self, text, first, second, third)) return;
     capture(3, text.data(), text.size());
 }
 
 static void capture_prompt_refresh(void *prompt, bool choice) noexcept {
-    if (prompt_capture_enabled()) {
+    if (prompt_capture_enabled() && !firmware_speaks()) {
         try {
             const auto prompt_table = *static_cast<void ***>(prompt);
             std::string text;
