@@ -43,12 +43,16 @@ static void boundary_beep(void);
  * queue that drains is reported to the apps that subscribed, and the state
  * file holds one byte per queue ('1' busy) for their queueIsEmpty. */
 #define QUEUES 5
-struct item { struct item *next; size_t size; unsigned char text[]; };
+/* A reading connection's chunk (kind 16) keeps its sender, connection and
+ * sequence; the app learns each chunk's end (kind 17), played or dropped. */
+struct item { struct item *next; unsigned pid, connection, sequence; size_t size; unsigned char text[]; };
 static struct item *queued[QUEUES], *current;
 static int current_priority = -1, feedback, events = -1, state = -1;
 static struct sockaddr_un subscribers[16];
 static socklen_t subscriber_sizes[16];
 static unsigned subscriber_count;
+static struct { unsigned pid, connection; } paused[16];
+static unsigned paused_count;
 static void stop_queues(unsigned which);
 static void feedback_interrupt(void);
 
@@ -271,13 +275,41 @@ static void subscribe(const unsigned char *name, size_t size) {
     subscriber_sizes[subscriber_count++] = length;
 }
 
+static void chunk_event(const struct item *item, int dropped) {
+    if (!item->connection) return;
+    unsigned char packet[21] = {'N', 'L', 'A', '1', 17, 0, (unsigned char)dropped, 0};
+    for (unsigned i = 0; i < 4; ++i) {
+        packet[12 + i] = (unsigned char)(item->connection >> (8 * i));
+        packet[16 + i] = (unsigned char)(item->sequence >> (8 * i));
+    }
+    struct sockaddr_un address = { .sun_family = AF_UNIX };
+    const int length = snprintf(address.sun_path + 1, sizeof address.sun_path - 1, "nls-speech-%u", item->pid);
+    sendto(events, packet, 20, MSG_DONTWAIT | MSG_NOSIGNAL, (struct sockaddr *)&address,
+           (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + (size_t)length));
+}
+
+static void drop(struct item *item) { chunk_event(item, 1); free(item); }
+
+static int is_paused(const struct item *item) {
+    for (unsigned i = 0; item->connection && i < paused_count; ++i)
+        if (paused[i].pid == item->pid && paused[i].connection == item->connection) return 1;
+    return 0;
+}
+
+/* The first item of a queue that may play: a paused connection's wait. */
+static struct item **playable(int priority) {
+    struct item **link = &queued[priority];
+    while (*link && is_paused(*link)) link = &(*link)->next;
+    return *link ? link : NULL;
+}
+
 static void clear_queue(int priority) {
-    while (queued[priority]) { struct item *next = queued[priority]->next; free(queued[priority]); queued[priority] = next; }
+    while (queued[priority]) { struct item *next = queued[priority]->next; drop(queued[priority]); queued[priority] = next; }
 }
 
 static void schedule(void) {
     int best = 0;
-    while (best < QUEUES && !queued[best]) ++best;
+    while (best < QUEUES && !playable(best)) ++best;
     if (current) {
         if (best >= current_priority) return;
         // More important speech cuts this phrase off; it is said again after.
@@ -287,13 +319,14 @@ static void schedule(void) {
     }
     if (feedback && speaker > 0) return;
     while (best < QUEUES) {
-        current = queued[best]; queued[best] = current->next; current->next = NULL;
+        struct item **link = playable(best);
+        current = *link; *link = current->next; current->next = NULL;
         current_priority = best;
         speaker = start_speaker(current->text, current->size, 0);
         if (speaker > 0) break;
-        free(current); current = NULL; current_priority = -1;
+        drop(current); current = NULL; current_priority = -1;
         if (!queued[best]) notify_done(best);
-        while (best < QUEUES && !queued[best]) ++best;
+        while (best < QUEUES && !playable(best)) ++best;
     }
     publish_state();
 }
@@ -302,24 +335,31 @@ static void schedule(void) {
 static void finish_current(void) {
     if (!current) return;
     const int priority = current_priority;
+    chunk_event(current, 0);
     free(current); current = NULL; current_priority = -1;
     if (!queued[priority]) notify_done(priority);
 }
 
-static void enqueue(int priority, int flush, const unsigned char *text, size_t size) {
+static void enqueue(int priority, int flush, const unsigned char *text, size_t size,
+                    unsigned pid, unsigned connection, unsigned sequence) {
     const int busy = queued[priority] || current_priority == priority;
     if (flush) {
         // The queue stays busy with the new phrase: no drained event between.
         clear_queue(priority);
         if (current_priority == priority) {
-            stop_speech(); free(current); current = NULL; current_priority = -1;
+            stop_speech(); drop(current); current = NULL; current_priority = -1;
         }
     }
     unsigned count = 0;
     for (struct item *i = queued[priority]; i; i = i->next) ++count;
     struct item *item = count < 64 && size ? malloc(sizeof *item + size) : NULL;
+    if (!item && connection) {
+        const struct item refused = {NULL, pid, connection, sequence, 0};
+        chunk_event(&refused, 1);
+    }
     if (item) {
         item->next = NULL; item->size = size; memcpy(item->text, text, size);
+        item->pid = pid; item->connection = connection; item->sequence = sequence;
         struct item **tail = &queued[priority];
         while (*tail) tail = &(*tail)->next;
         *tail = item;
@@ -333,8 +373,42 @@ static void stop_queues(unsigned which) {
         if (which < QUEUES ? (unsigned)p != which : which == 254 && (p < 1 || p > 3)) continue;
         const int busy = queued[p] || current_priority == p;
         clear_queue(p);
-        if (current_priority == p) { stop_speech(); free(current); current = NULL; current_priority = -1; }
+        if (current_priority == p) { stop_speech(); drop(current); current = NULL; current_priority = -1; }
         if (busy) notify_done(p);
+    }
+    schedule();
+}
+
+/* A reading connection stopped (18) drops its chunks; paused (19, flag 1)
+ * its chunks wait, the one being said starting again on resume (flag 0). */
+static void stop_connection(unsigned pid, unsigned connection) {
+    for (int p = 0; p < QUEUES; ++p) {
+        const int busy = queued[p] || current_priority == p;
+        for (struct item **link = &queued[p]; *link;) {
+            if ((*link)->pid == pid && (*link)->connection == connection) {
+                struct item *gone = *link; *link = gone->next; drop(gone);
+            } else link = &(*link)->next;
+        }
+        if (current && current_priority == p && current->pid == pid && current->connection == connection) {
+            stop_speech(); drop(current); current = NULL; current_priority = -1;
+        }
+        if (busy && !queued[p] && current_priority != p) notify_done(p);
+    }
+    schedule();
+}
+
+static void pause_connection(unsigned pid, unsigned connection, int pause) {
+    unsigned i = 0;
+    while (i < paused_count && (paused[i].pid != pid || paused[i].connection != connection)) ++i;
+    if (!pause) {
+        if (i < paused_count) paused[i] = paused[--paused_count];
+    } else if (i == paused_count && paused_count < sizeof paused / sizeof paused[0]) {
+        paused[paused_count].pid = pid; paused[paused_count++].connection = connection;
+        if (current && current->pid == pid && current->connection == connection) {
+            stop_speech();
+            current->next = queued[current_priority]; queued[current_priority] = current;
+            current = NULL; current_priority = -1;
+        }
     }
     schedule();
 }
@@ -527,14 +601,28 @@ int main(int argc, char **argv) {
         const ssize_t size = recv(fd, packet, sizeof packet, 0);
         if (size < 0) { if (errno == EINTR) continue; perror("recv"); break; }
         if (size < 12 || size > 65548 || memcmp(packet, "NLA1", 4) != 0) continue;
-        if (speaking && packet[4] >= 12 && packet[4] <= 14) {
+        if (speaking && packet[4] >= 12 && packet[4] <= 19 && packet[4] != 15 && packet[4] != 17) {
             // 12: a phrase the firmware queued (byte 6 its priority, flags bit
             // 2 interrupt); 13: subscribe the sender's socket named by the
-            // text to queue events; 14: stop queue byte 6.
+            // text to queue events; 14: stop queue byte 6. 16: a reading
+            // chunk (u32 connection, u32 sequence, text) queued at byte 6;
+            // 18: stop a connection; 19: pause (flags 1) or resume it.
+            unsigned sender = 0, connection = 0, sequence = 0;
+            for (unsigned i = 0; i < 4; ++i) {
+                sender |= (unsigned)packet[8 + i] << (i * 8);
+                if (size >= 16) connection |= (unsigned)packet[12 + i] << (i * 8);
+                if (size >= 20) sequence |= (unsigned)packet[16 + i] << (i * 8);
+            }
+            const int priority = packet[6] < QUEUES ? packet[6] : 3;
             if (packet[4] == 12 && preferences.value[NP_ENABLED])
-                enqueue(packet[6] < QUEUES ? packet[6] : 3, packet[5] & 2, packet + 12, (size_t)size - 12);
+                enqueue(priority, packet[5] & 2, packet + 12, (size_t)size - 12, sender, 0, 0);
             if (packet[4] == 13) subscribe(packet + 12, (size_t)size - 12);
             if (packet[4] == 14) stop_queues(packet[6]);
+            if (packet[4] == 16 && size >= 20 && connection)
+                enqueue(priority, 0, packet + 20, preferences.value[NP_ENABLED] ? (size_t)size - 20 : 0,
+                        sender, connection, sequence);
+            if (packet[4] == 18 && size >= 16) stop_connection(sender, connection);
+            if (packet[4] == 19 && size >= 16) pause_connection(sender, connection, packet[5] & 1);
             continue;
         }
         if (size > 4108) continue;
@@ -563,7 +651,7 @@ int main(int argc, char **argv) {
                 previous_size = size;
                 previous_at = now;
                 // Captured speech interrupts what is being said.
-                enqueue(3, 1, packet + 12, (size_t)size - 12);
+                enqueue(3, 1, packet + 12, (size_t)size - 12, 0, 0, 0);
             }
             continue;
         }
