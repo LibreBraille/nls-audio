@@ -349,6 +349,29 @@ static void speak(const unsigned char *text, size_t size, int with_blip) {
     feedback = speaker > 0;
 }
 
+/* The firmware's speech toggle (baker's ToggleTTS) is the global TTSStatus
+ * setting. 3.1's own speech applies it itself; captured speech (3.0.1, the
+ * private editors) follows it here. Read again only when the file changes. */
+static int speech_on(void) {
+    static struct timespec seen;
+    static int on = 1;
+    char path[PATH_MAX];
+    struct stat file;
+    if (np_path(path, sizeof path, "/mnt/profile/userprofile/globalConfig.xml") < 0 || stat(path, &file) < 0)
+        return on;
+    if (file.st_mtim.tv_sec == seen.tv_sec && file.st_mtim.tv_nsec == seen.tv_nsec) return on;
+    FILE *config = fopen(path, "r");
+    if (!config) return on;
+    char line[256];
+    int found = 1;
+    while (fgets(line, sizeof line, config))
+        if (strstr(line, "<Setting name=\"TTSStatus\">")) { found = !strstr(line, ">false<"); break; }
+    fclose(config);
+    seen = file.st_mtim;
+    on = found;
+    return on;
+}
+
 static void change_rate(const char *command) {
     const char *backend = getenv("NLS_AUDIO_SYNTHESIZER");
     if (!backend || !*backend) return;
@@ -523,7 +546,7 @@ int main(int argc, char **argv) {
                 continue;
             }
             if (packet[4] >= 1 && packet[4] <= 8) {
-                if (!preferences.value[NP_ENABLED]) continue;
+                if (!preferences.value[NP_ENABLED] || !speech_on()) continue;
                 if (!preferences.value[NP_KEYBOARD_ECHO] &&
                     (packet[4] == 2 || packet[4] == 6 || packet[4] == 7)) continue;
                 const long long now = milliseconds();
