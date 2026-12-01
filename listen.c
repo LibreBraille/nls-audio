@@ -307,19 +307,23 @@ static void finish_current(void) {
 }
 
 static void enqueue(int priority, int flush, const unsigned char *text, size_t size) {
+    const int busy = queued[priority] || current_priority == priority;
     if (flush) {
+        // The queue stays busy with the new phrase: no drained event between.
         clear_queue(priority);
-        if (current_priority == priority) { stop_speech(); finish_current(); }
+        if (current_priority == priority) {
+            stop_speech(); free(current); current = NULL; current_priority = -1;
+        }
     }
     unsigned count = 0;
     for (struct item *i = queued[priority]; i; i = i->next) ++count;
-    if (count >= 64 || !size) { schedule(); return; }
-    struct item *item = malloc(sizeof *item + size);
-    if (!item) { perror("queue phrase"); schedule(); return; }
-    item->next = NULL; item->size = size; memcpy(item->text, text, size);
-    struct item **tail = &queued[priority];
-    while (*tail) tail = &(*tail)->next;
-    *tail = item;
+    struct item *item = count < 64 && size ? malloc(sizeof *item + size) : NULL;
+    if (item) {
+        item->next = NULL; item->size = size; memcpy(item->text, text, size);
+        struct item **tail = &queued[priority];
+        while (*tail) tail = &(*tail)->next;
+        *tail = item;
+    } else if (busy && !queued[priority] && current_priority != priority) notify_done(priority);
     schedule();
 }
 
