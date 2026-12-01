@@ -665,8 +665,10 @@ int main(int argc, char **argv) {
                 memcpy(previous, packet, size);
                 previous_size = size;
                 previous_at = now;
-                // Captured speech interrupts what is being said.
-                enqueue(3, 1, packet + 12, (size_t)size - 12, 0, 0, 0);
+                // Captured speech interrupts what is being said, as the
+                // firmware's own does, except a phrase (speakPhrase, kind 1)
+                // that the firmware queues: its flags lack the interrupt bit.
+                enqueue(3, packet[4] != 1 || (packet[5] & 2), packet + 12, (size_t)size - 12, 0, 0, 0);
             }
             continue;
         }

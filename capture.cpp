@@ -424,9 +424,20 @@ EXPORT(navigation_31, NAVIGATION_31_SYMBOL,
     capture(3, text.data(), text.size());
 }
 
+// A toggle (ToggleValuePrompt, a MultipleValuePrompt) refreshes through
+// Prompt::refreshDisplay. The firmware says its title and value, like a choice.
+static bool is_toggle(const void *prompt) noexcept {
+    static void *const table = [] {
+        void *vtable = dlsym(RTLD_DEFAULT, "_ZTV17ToggleValuePrompt");
+        return vtable ? static_cast<void *>(static_cast<char *>(vtable) + 2 * sizeof(void *)) : nullptr;
+    }();
+    return table && *static_cast<void *const *>(prompt) == table;
+}
+
 static void capture_prompt_refresh(void *prompt, bool choice) noexcept {
     if (prompt_capture_enabled() && !firmware_speaks()) {
         try {
+            choice = choice || is_toggle(prompt);
             const auto prompt_table = *static_cast<void ***>(prompt);
             std::string text;
             const bool hw_label = hw_label_text() != nullptr;
