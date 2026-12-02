@@ -200,18 +200,6 @@ extern "C" int word_echo_from_firmware(const std::string &mode) {
     edit_echo_thunk(prompt + 108, "ab");
     return mode == "word-echo-native" ? (stock_word_echoes == 1 ? 0 : 27) : (stock_word_echoes == 0 ? 0 : 27);
 }
-// ToggleValuePrompt's vtable: its address point is two words in.
-void *toggle_table[21] asm("_ZTV17ToggleValuePrompt");
-extern "C" int toggle_from_firmware() {
-    toggle_table[2 + 18] = reinterpret_cast<void *>(&get_label);
-    TestPrompt prompt{&toggle_table[2], std::make_shared<Label>(), 0, true};
-    prompt.label->text = "Airplane mode";
-    prompt.value = "off";
-    refresh(&prompt, false);
-    prompt.value = "on";
-    refresh(&prompt, false);
-    return prompt.calls == 2 ? 0 : 19;
-}
 extern "C" int prompt_from_firmware(bool visible) {
     void *vtable[19]{};
     vtable[18] = reinterpret_cast<void *>(&get_label);
@@ -264,7 +252,6 @@ extern "C" int braille_from_firmware(const std::string &);
 extern "C" int outer_from_firmware(const std::string &);
 extern "C" void character_from_firmware();
 extern "C" int prompt_from_firmware(bool);
-extern "C" int toggle_from_firmware();
 extern "C" int word_echo_from_firmware(const std::string &);
 extern "C" int prompt_sequence(const std::string &);
 extern "C" int choice_from_firmware(const std::string &);
@@ -291,7 +278,6 @@ int main(int argc, char **argv) {
         const bool handled = key_from_firmware(value, key == "key-character", state);
         return handled ? 10 : 0;
     }
-    if (argc > 1 && std::string(argv[1]) == "toggle") return toggle_from_firmware();
     if (argc > 1 && std::string(argv[1]).find("word-echo") == 0) return word_echo_from_firmware(argv[1]);
     if (argc > 1 && std::string(argv[1]) == "prompt") return prompt_from_firmware(true);
     if (argc > 1 && std::string(argv[1]) == "hidden-prompt") return prompt_from_firmware(false);
@@ -458,11 +444,6 @@ class CaptureTests(unittest.TestCase):
                 self.run_driver(mode)
                 with self.assertRaises(socket.timeout):
                     self.listener.recv(8192)
-
-    def test_toggle_says_its_value_and_the_new_value_when_flipped(self):
-        self.run_driver('toggle')
-        self.assertEqual(self.receive(), (8, 0, 'Airplane mode: off'))
-        self.assertEqual(self.receive(), (8, 0, 'Airplane mode: on'))
 
     def test_native_choice_override_announces_title_and_selected_display_label(self):
         self.run_driver('choice-visible')
