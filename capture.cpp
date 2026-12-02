@@ -390,6 +390,33 @@ EXPORT(deletion, DELETION_SYMBOL, (void *self, const std::string &text)) {
     capture(7, text.data(), text.size());
 }
 
+// An edit field's keyboard echo (the word or character the firmware chose,
+// passed to EditPrompt::keyboardEcho, called through its interface thunk).
+// 3.0.1 speaks it only when the prompt's flag +0x9e is set, which nothing
+// sets there: capture it unless the prompt suppresses spoken input (+0x70);
+// nls-speech's keyboard echo setting decides in the worker.
+#define EDIT_ECHO_SYMBOL "_ZN10EditPrompt12keyboardEchoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"
+#define EDIT_ECHO_THUNK_301 "_ZThn108_N10EditPrompt12keyboardEchoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"
+static void edit_echo(void *self, const unsigned char *prompt, const std::string &text, const char *symbol) noexcept {
+    if (forwarded<void *, const std::string &>(symbol, self, text)) return;
+    if (prompt[0x70]) return;
+    if (prompt[0x9e]) {
+        const int saved_errno = errno;
+        using Echo = void (*)(void *, const std::string &);
+        const auto original = reinterpret_cast<Echo>(dlsym(RTLD_NEXT, symbol));
+        errno = saved_errno;
+        if (original) original(self, text);
+        return;
+    }
+    capture(6, text.data(), text.size());
+}
+EXPORT(edit_keyboard, EDIT_ECHO_SYMBOL, (void *self, const std::string &text)) {
+    edit_echo(self, static_cast<const unsigned char *>(self), text, EDIT_ECHO_SYMBOL);
+}
+EXPORT(edit_keyboard_thunk, EDIT_ECHO_THUNK_301, (void *self, const std::string &text)) {
+    edit_echo(self, static_cast<const unsigned char *>(self) - 108, text, EDIT_ECHO_THUNK_301);
+}
+
 static void capture_hw_label(const void *label, bool flush) noexcept {
     // 3.1 MultipleValuePrompt::refreshDisplay speaks its value itself. The
     // outer refresh hook emits title + value once, with the normal dedup rules.

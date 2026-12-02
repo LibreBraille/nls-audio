@@ -187,6 +187,19 @@ extern "C" int choice_from_firmware(const std::string &mode) {
         prompt.label.use_count() != 1 || (!prompt.visible && prompt.value_calls != 0)) return 26;
     return 0;
 }
+// EditPrompt::keyboardEcho and its interface thunk (this - 108 on 3.0.1).
+static unsigned stock_word_echoes;
+extern "C" void edit_echo(void *, const std::string &) asm("_ZN10EditPrompt12keyboardEchoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE");
+extern "C" void edit_echo(void *, const std::string &) { ++stock_word_echoes; }
+extern "C" void edit_echo_thunk(void *, const std::string &) asm("_ZThn108_N10EditPrompt12keyboardEchoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE");
+extern "C" void edit_echo_thunk(void *object, const std::string &text) { edit_echo(static_cast<char *>(object) - 108, text); }
+extern "C" int word_echo_from_firmware(const std::string &mode) {
+    unsigned char prompt[0x200] = {};
+    prompt[0x70] = mode == "word-echo-password";
+    prompt[0x9e] = mode == "word-echo-native";
+    edit_echo_thunk(prompt + 108, "ab");
+    return mode == "word-echo-native" ? (stock_word_echoes == 1 ? 0 : 27) : (stock_word_echoes == 0 ? 0 : 27);
+}
 // ToggleValuePrompt's vtable: its address point is two words in.
 void *toggle_table[21] asm("_ZTV17ToggleValuePrompt");
 extern "C" int toggle_from_firmware() {
@@ -252,6 +265,7 @@ extern "C" int outer_from_firmware(const std::string &);
 extern "C" void character_from_firmware();
 extern "C" int prompt_from_firmware(bool);
 extern "C" int toggle_from_firmware();
+extern "C" int word_echo_from_firmware(const std::string &);
 extern "C" int prompt_sequence(const std::string &);
 extern "C" int choice_from_firmware(const std::string &);
 extern "C" bool key_from_firmware(unsigned, bool, int);
@@ -278,6 +292,7 @@ int main(int argc, char **argv) {
         return handled ? 10 : 0;
     }
     if (argc > 1 && std::string(argv[1]) == "toggle") return toggle_from_firmware();
+    if (argc > 1 && std::string(argv[1]).find("word-echo") == 0) return word_echo_from_firmware(argv[1]);
     if (argc > 1 && std::string(argv[1]) == "prompt") return prompt_from_firmware(true);
     if (argc > 1 && std::string(argv[1]) == "hidden-prompt") return prompt_from_firmware(false);
     errno = EDOM;
@@ -432,6 +447,17 @@ class CaptureTests(unittest.TestCase):
                         '-ldl', '-o', str(self.library)], check=True)
         self.run_driver('prompt')
         self.assertEqual(self.receive(), (8, 0, 'Time and date'))
+
+    def test_edit_field_keyboard_echo_is_captured_where_the_firmware_does_not_speak_it(self):
+        self.run_driver('word-echo')
+        self.assertEqual(self.receive(), (6, 0, 'ab'))
+
+    def test_edit_field_keyboard_echo_keeps_password_silence_and_native_echo(self):
+        for mode in ('word-echo-password', 'word-echo-native'):
+            with self.subTest(mode=mode):
+                self.run_driver(mode)
+                with self.assertRaises(socket.timeout):
+                    self.listener.recv(8192)
 
     def test_toggle_says_its_value_and_the_new_value_when_flipped(self):
         self.run_driver('toggle')
