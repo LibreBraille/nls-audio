@@ -660,9 +660,11 @@ int main(int argc, char **argv) {
                 // A visible prompt can refresh twice as an app opens, and a
                 // line can be captured as a refresh and as navigation at
                 // once: the same text within 300 ms is said once. Keep
-                // repeated keyboard characters audible.
+                // repeated keyboard characters and repeated moves (over
+                // "ll", say) audible.
                 const int keyboard = packet[4] == 2 || packet[4] == 6 || packet[4] == 7;
-                if (!keyboard && previous_size == size && now - previous_at < 300 &&
+                if (!keyboard && (packet[4] == 8 || packet[4] != previous[4]) &&
+                    previous_size == size && now - previous_at < 300 &&
                     memcmp(previous + 12, packet + 12, (size_t)size - 12) == 0)
                     continue;
                 memcpy(previous, packet, size);
