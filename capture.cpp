@@ -459,8 +459,31 @@ static bool is_toggle(void **prompt_table) noexcept {
     return toggle && prompt_table == toggle + 2;
 }
 
+// 3.0.1 has no speech settings: Displayer's keyboard echo mode (the int at
+// +8, after the echo flags; 0 off, 1 words, 2 characters, 3 both) stays 0,
+// so its editors never echo a typed word. Give it 2.6's and 3.1's default,
+// words; nls-speech's keyboard echo setting still decides in the worker.
+// 2.6, which has the setting (and Displayer::setPhraseVoice), is left alone.
+static bool apply_word_echo() noexcept {
+    const int saved_errno = errno;
+    using GetInstance = void *(*)();
+    const auto get_instance = reinterpret_cast<GetInstance>(dlsym(RTLD_DEFAULT, "_ZN9Displayer11getInstanceEv"));
+    const bool has_settings = dlsym(RTLD_DEFAULT,
+        "_ZN9Displayer14setPhraseVoiceERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE") != nullptr;
+    errno = saved_errno;
+    if (!get_instance || has_settings) return false;
+    auto &mode = *reinterpret_cast<int *>(static_cast<char *>(get_instance()) + 8);
+    if (mode == 0) mode = 1;
+    return true;
+}
+static void default_word_echo() noexcept {
+    static const bool applied = apply_word_echo();
+    (void)applied;
+}
+
 static void capture_prompt_refresh(void *prompt, bool choice) noexcept {
     if (prompt_capture_enabled() && !firmware_speaks()) {
+        if (!hw_label_text()) default_word_echo();
         try {
             const auto prompt_table = *static_cast<void ***>(prompt);
             std::string text;

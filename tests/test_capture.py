@@ -217,6 +217,25 @@ extern "C" int toggle_from_firmware(const std::string &) {
     if (!refresh(&prompt, false)) return 28;
     return prompt.display.use_count() == 1 && prompt.title.use_count() == 1 ? 0 : 29;
 }
+// Displayer: echo flag bytes, then the keyboard echo mode. 2.6 has the
+// setting (and setPhraseVoice); 3.0.1 has neither.
+struct FakeDisplayer { unsigned char flags[8]; int keyboard_echo; };
+static FakeDisplayer displayer;
+extern "C" void *displayer_instance() asm("_ZN9Displayer11getInstanceEv");
+extern "C" void *displayer_instance() { return &displayer; }
+#ifdef NLS_FIXTURE_PHRASE_VOICE
+extern "C" void set_phrase_voice(void *, const std::string &)
+    asm("_ZN9Displayer14setPhraseVoiceERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE");
+extern "C" void set_phrase_voice(void *, const std::string &) {}
+#endif
+extern "C" int keyboard_echo_mode_after_prompt(int initial) {
+    displayer.keyboard_echo = initial;
+    void *vtable[19]{};
+    vtable[18] = reinterpret_cast<void *>(&get_label);
+    TestPrompt prompt{vtable, std::make_shared<Label>(), 0, true};
+    refresh(&prompt, false);
+    return displayer.keyboard_echo;
+}
 // EditPrompt::keyboardEcho and its interface thunk (this - 108 on 3.0.1).
 static unsigned stock_word_echoes;
 extern "C" void edit_echo(void *, const std::string &) asm("_ZN10EditPrompt12keyboardEchoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE");
@@ -286,10 +305,13 @@ extern "C" int word_echo_from_firmware(const std::string &);
 extern "C" int prompt_sequence(const std::string &);
 extern "C" int choice_from_firmware(const std::string &);
 extern "C" int toggle_from_firmware(const std::string &);
+extern "C" int keyboard_echo_mode_after_prompt(int);
 extern "C" bool key_from_firmware(unsigned, bool, int);
 int main(int argc, char **argv) {
     if (argc > 1 && std::string(argv[1]).find("choice-") == 0)
         return choice_from_firmware(std::string(argv[1]));
+    if (argc > 1 && std::string(argv[1]).find("echo-mode-") == 0)
+        return keyboard_echo_mode_after_prompt(std::stoi(std::string(argv[1]).substr(10)));
     if (argc > 1 && std::string(argv[1]) == "toggle")
         return toggle_from_firmware(std::string(argv[1]));
     if (argc > 1 && std::string(argv[1]).find("outer-key-") == 0)
@@ -338,6 +360,10 @@ class CaptureTests(unittest.TestCase):
         cls.no_choice_getter.mkdir()
         subprocess.run([COMPILER, '-shared', '-fPIC', '-O2', '-DNLS_FIXTURE_NO_CHOICE_GETTER',
                         str(cls.dir / 'firmware.cpp'), '-o', str(cls.no_choice_getter / 'libfixture.so')], check=True)
+        cls.with_settings = cls.dir / 'with-settings'
+        cls.with_settings.mkdir()
+        subprocess.run([COMPILER, '-shared', '-fPIC', '-O2', '-DNLS_FIXTURE_PHRASE_VOICE',
+                        str(cls.dir / 'firmware.cpp'), '-o', str(cls.with_settings / 'libfixture.so')], check=True)
         subprocess.run([COMPILER, str(cls.dir / 'driver.cpp'), '-L' + str(cls.dir),
                         '-Wl,-rpath,' + str(cls.dir), '-lfixture',
                         '-o', str(cls.dir / 'driver')], check=True)
@@ -481,6 +507,14 @@ class CaptureTests(unittest.TestCase):
     def test_native_choice_override_announces_title_and_selected_display_label(self):
         self.run_driver('choice-visible')
         self.assertEqual(self.receive(), (8, 0, 'Synthesizer: eSpeak'))
+
+    def test_keyboard_echo_defaults_to_words_without_firmware_settings(self):
+        # The driver exits with the Displayer's keyboard echo mode after a prompt refresh.
+        for mode, fixture, expected in [('echo-mode-0', None, 1), ('echo-mode-2', None, 2),
+                                        ('echo-mode-0', self.with_settings, 0)]:
+            with self.subTest(mode=mode, settings=fixture is not None):
+                self.run_driver(mode, fixture=fixture, expected=expected)
+                self.receive()
 
     def test_toggle_announces_title_and_value_and_its_flip(self):
         self.run_driver('toggle')
