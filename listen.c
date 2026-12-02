@@ -303,6 +303,29 @@ static int client_path(char *path, size_t size, unsigned pid) {
     return length < 0 || (size_t)length >= size ? -1 : 0;
 }
 
+/* Apps subscribe once. When the worker starts again, take back the apps
+ * whose client-PID sockets still answer, and remove the files of gone ones. */
+static void adopt_clients(void) {
+    char pattern[sizeof socket_dir + 8];
+    if (snprintf(pattern, sizeof pattern, "%sclient-*", socket_dir) >= (int)sizeof pattern) return;
+    glob_t clients;
+    if (glob(pattern, 0, NULL, &clients) != 0) return;
+    for (size_t i = 0; i < clients.gl_pathc; ++i) {
+        const char *path = clients.gl_pathv[i];
+        struct sockaddr_un address = { .sun_family = AF_UNIX };
+        if (strlen(path) >= sizeof address.sun_path) continue;
+        strcpy(address.sun_path, path);
+        const int probe = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        if (probe < 0) break;
+        if (connect(probe, (struct sockaddr *)&address, sizeof address) == 0)
+            subscribe((const unsigned char *)path, strlen(path));
+        else if (errno == ECONNREFUSED)
+            unlink(path);
+        close(probe);
+    }
+    globfree(&clients);
+}
+
 static void chunk_event(const struct item *item, int dropped) {
     if (!item->connection) return;
     unsigned char packet[21] = {'N', 'L', 'A', '1', 17, 0, (unsigned char)dropped, 0};
@@ -567,7 +590,10 @@ int main(int argc, char **argv) {
         sigemptyset(&child_action.sa_mask);
         sigaction(SIGCHLD, &child_action, NULL);
         const char *slash = strrchr(path, '/');
-        if (slash && (size_t)(slash - path) + 1 < sizeof socket_dir) memcpy(socket_dir, path, (size_t)(slash - path) + 1);
+        if (slash && (size_t)(slash - path) + 1 < sizeof socket_dir) {
+            memcpy(socket_dir, path, (size_t)(slash - path) + 1);
+            adopt_clients();
+        }
         if (slash && (size_t)(slash - path) + 8 < sizeof state_path) {
             memcpy(state_path, path, (size_t)(slash - path) + 1);
             strcpy(state_path + (slash - path) + 1, "queues");
