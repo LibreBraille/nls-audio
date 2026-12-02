@@ -25,6 +25,8 @@ __attribute__((visibility("hidden"))) char __libc_single_threaded = 0;
 
 #ifndef NLS_AUDIO_ONLY
 static thread_local unsigned keyboard_sequence __attribute__((tls_model("initial-exec"))) = 0;
+// Each key the app handles; a navigation echo repeated within one key is said once.
+static thread_local unsigned key_generation __attribute__((tls_model("initial-exec"))) = 0;
 #endif
 
 static bool capture(unsigned char kind, const char *text, std::size_t size,
@@ -115,6 +117,9 @@ static bool capture_character(unsigned char kind, wchar_t character) noexcept {
 extern "C" bool base_key(void *, const void *)
     asm("_ZN7BaseApp20handleKeyCombinationERK19KeyCombinationEvent");
 extern "C" bool base_key(void *app, const void *event) {
+#ifndef NLS_AUDIO_ONLY
+    ++key_generation;
+#endif
     using Value = unsigned (*)(const void *);
     using Predicate = bool (*)(const void *);
 #ifndef NLS_AUDIO_ONLY
@@ -364,10 +369,21 @@ EXPORT(character, CHARACTER_SYMBOL,
     (void)capture_character(2, character);
 }
 
+// 3.0.1's document reader echoes the paragraph twice for one thumb key
+// (panning back to its start); say it once. A second key press over the
+// same text (moving across "ll") is still said.
+struct NavigationEcho { unsigned generation; std::size_t size; char text[256]; };
+static thread_local NavigationEcho last_navigation __attribute__((tls_model("initial-exec"))) = {};
 EXPORT(navigation, NAVIGATION_SYMBOL,
        (void *self, const std::string &text, bool first, bool second)) {
     if (forwarded<void *, const std::string &, bool, bool>(NAVIGATION_SYMBOL, self, text, first, second)) return;
-    capture(3, text.data(), text.size());
+    auto &last = last_navigation;
+    if (key_generation && last.generation == key_generation && last.size == text.size() &&
+        text.size() <= sizeof last.text && std::memcmp(last.text, text.data(), text.size()) == 0) return;
+    if (!capture(3, text.data(), text.size())) return;
+    last.generation = text.size() <= sizeof last.text ? key_generation : 0;
+    last.size = text.size();
+    if (last.generation) std::memcpy(last.text, text.data(), text.size());
 }
 
 EXPORT(pan, PAN_SYMBOL, (void *self, const std::string &text)) {

@@ -45,6 +45,18 @@ extern "C" bool key_from_firmware(unsigned value, bool character, int state) {
     KeyEvent event{value, character, state};
     return base_key(nullptr, &event);
 }
+extern "C" void navigation(void *, const std::string &, bool, bool)
+    asm("_ZN9Displayer14navigationEchoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEbb");
+extern "C" void navigation(void *, const std::string &, bool, bool) {}
+// One key echoing the same paragraph twice, then a second key over the same text.
+extern "C" void navigation_from_firmware() {
+    KeyEvent event{0xf000, false, -1};
+    base_key(nullptr, &event);
+    navigation(nullptr, "Second paragraph.", false, false);
+    navigation(nullptr, "Second paragraph.", false, false);
+    base_key(nullptr, &event);
+    navigation(nullptr, "Second paragraph.", false, false);
+}
 extern "C" void keyboard(void *, const std::string &)
     asm("_ZN9Displayer12keyboardEchoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE");
 extern "C" void keyboard(void *, const std::string &) {}
@@ -306,12 +318,14 @@ extern "C" int prompt_sequence(const std::string &);
 extern "C" int choice_from_firmware(const std::string &);
 extern "C" int toggle_from_firmware(const std::string &);
 extern "C" int keyboard_echo_mode_after_prompt(int);
+extern "C" void navigation_from_firmware();
 extern "C" bool key_from_firmware(unsigned, bool, int);
 int main(int argc, char **argv) {
     if (argc > 1 && std::string(argv[1]).find("choice-") == 0)
         return choice_from_firmware(std::string(argv[1]));
     if (argc > 1 && std::string(argv[1]).find("echo-mode-") == 0)
         return keyboard_echo_mode_after_prompt(std::stoi(std::string(argv[1]).substr(10)));
+    if (argc > 1 && std::string(argv[1]) == "navigation-twice") { navigation_from_firmware(); return 0; }
     if (argc > 1 && std::string(argv[1]) == "toggle")
         return toggle_from_firmware(std::string(argv[1]));
     if (argc > 1 && std::string(argv[1]).find("outer-key-") == 0)
@@ -515,6 +529,11 @@ class CaptureTests(unittest.TestCase):
             with self.subTest(mode=mode, settings=fixture is not None):
                 self.run_driver(mode, fixture=fixture, expected=expected)
                 self.receive()
+
+    def test_navigation_echo_repeated_within_one_key_is_captured_once(self):
+        self.run_driver('navigation-twice')
+        self.assertEqual([self.receive() for _ in range(2)], [(3, 0, 'Second paragraph.')] * 2)
+        with self.assertRaises(socket.timeout): self.listener.recv(8192)
 
     def test_toggle_announces_title_and_value_and_its_flip(self):
         self.run_driver('toggle')
