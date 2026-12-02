@@ -174,9 +174,14 @@ start() {
     case "$initial_volume" in ''|*[!0-9]*) fail 'invalid initial volume'; return 1;; esac
     [ "$initial_volume" -le 57 ] || { fail 'invalid initial volume'; return 1; }
     export NLS_AUDIO_INITIAL_VOLUME=$initial_volume
+    # 3.1's audio server sets the volume of each output (headset, Bluetooth)
+    # itself; the headphone mixer keeps the level the card's profile gives it.
+    firmware_volume=0
+    [ "$profile" != NLS_eReader:3.1.0_build4432 ] || firmware_volume=1
     headphone_switch=on,on
-    [ "$initial_volume" != 0 ] || headphone_switch=off,off
-    if ! { "$mixer" -q -c 0 cset name='Headphone Volume' "$initial_volume,$initial_volume" &&
+    [ "$initial_volume" != 0 ] || [ "$firmware_volume" = 1 ] || headphone_switch=off,off
+    if ! { { [ "$firmware_volume" = 1 ] ||
+             "$mixer" -q -c 0 cset name='Headphone Volume' "$initial_volume,$initial_volume"; } &&
            "$mixer" -q -c 0 cset name='Headphone Switch' "$headphone_switch" &&
            "$mixer" -q -c 0 cset name='Mixout Left DAC Left Switch' on &&
            "$mixer" -q -c 0 cset name='Mixout Right DAC Right Switch' on; }; then
@@ -194,6 +199,7 @@ start() {
         unset LD_PRELOAD NLS_AUDIO_SYNTHESIZER
         export ALSA_CONFIG_PATH="$lib/alsa.conf"
         export NLS_AUDIO_AMIXER="$mixer"
+        export NLS_AUDIO_FIRMWARE_VOLUME="$firmware_volume"
         if [ -n "$speech_adapter" ]; then
             export NLS_AUDIO_SYNTHESIZER="$root/opt/lib/nls-speech/synthesize"
             export NLS_SPEECH_NORMALIZER="$root/opt/lib/nls-speech/normalize"
