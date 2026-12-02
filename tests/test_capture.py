@@ -138,7 +138,9 @@ static std::shared_ptr<Label> get_label(void *object) {
     return static_cast<TestPrompt *>(object)->label;
 }
 extern "C" bool refresh(void *, bool) asm("_ZN6Prompt14refreshDisplayEb");
+static bool refresh_toggle(void *);
 extern "C" bool refresh(void *object, bool) {
+    if (refresh_toggle(object)) return true;
     auto *prompt = static_cast<TestPrompt *>(object);
     ++prompt->calls;
     return prompt->visible;
@@ -186,6 +188,34 @@ extern "C" int choice_from_firmware(const std::string &mode) {
     if (prompt.calls != 0 || prompt.choice_calls != expected || !prompt.choice_forced ||
         prompt.label.use_count() != 1 || (!prompt.visible && prompt.value_calls != 0)) return 26;
     return 0;
+}
+// 3.0.1 ToggleValuePrompt: getLabel is the title; the display label after
+// the vptr and the content pointer reads "title: value".
+extern "C" void *toggle_vtable[21] asm("_ZTV17ToggleValuePrompt");
+void *toggle_vtable[21];
+struct TogglePrompt {
+    void **vtable;
+    void *content;
+    std::shared_ptr<Label> display, title;
+    unsigned calls;
+    bool visible;
+};
+static std::shared_ptr<Label> toggle_title(void *object) { return static_cast<TogglePrompt *>(object)->title; }
+static bool refresh_toggle(void *object) {
+    auto &prompt = *static_cast<TogglePrompt *>(object);
+    if (prompt.vtable != toggle_vtable + 2) return false;
+    ++prompt.calls;
+    return true;
+}
+extern "C" int toggle_from_firmware(const std::string &) {
+    toggle_vtable[2 + 18] = reinterpret_cast<void *>(&toggle_title);
+    TogglePrompt prompt{toggle_vtable + 2, nullptr, std::make_shared<Label>(), std::make_shared<Label>(), 0, true};
+    prompt.title->text = "format markers";
+    prompt.display->text = "format markers: off";
+    if (!refresh(&prompt, false)) return 28;
+    prompt.display = std::make_shared<Label>(); prompt.display->text = "format markers: on";
+    if (!refresh(&prompt, false)) return 28;
+    return prompt.display.use_count() == 1 && prompt.title.use_count() == 1 ? 0 : 29;
 }
 // EditPrompt::keyboardEcho and its interface thunk (this - 108 on 3.0.1).
 static unsigned stock_word_echoes;
@@ -255,10 +285,13 @@ extern "C" int prompt_from_firmware(bool);
 extern "C" int word_echo_from_firmware(const std::string &);
 extern "C" int prompt_sequence(const std::string &);
 extern "C" int choice_from_firmware(const std::string &);
+extern "C" int toggle_from_firmware(const std::string &);
 extern "C" bool key_from_firmware(unsigned, bool, int);
 int main(int argc, char **argv) {
     if (argc > 1 && std::string(argv[1]).find("choice-") == 0)
         return choice_from_firmware(std::string(argv[1]));
+    if (argc > 1 && std::string(argv[1]) == "toggle")
+        return toggle_from_firmware(std::string(argv[1]));
     if (argc > 1 && std::string(argv[1]).find("outer-key-") == 0)
         return outer_from_firmware(std::string(argv[1]));
     if (argc > 1 && std::string(argv[1]).find("braille-key-") == 0)
@@ -448,6 +481,11 @@ class CaptureTests(unittest.TestCase):
     def test_native_choice_override_announces_title_and_selected_display_label(self):
         self.run_driver('choice-visible')
         self.assertEqual(self.receive(), (8, 0, 'Synthesizer: eSpeak'))
+
+    def test_toggle_announces_title_and_value_and_its_flip(self):
+        self.run_driver('toggle')
+        self.assertEqual([self.receive() for _ in range(2)],
+                         [(8, 0, 'format markers: off'), (8, 0, 'format markers: on')])
 
     def test_choice_missing_public_getter_falls_back_to_title(self):
         self.run_driver('choice-visible', fixture=self.no_choice_getter)

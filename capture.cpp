@@ -452,6 +452,13 @@ EXPORT(navigation_31, NAVIGATION_31_SYMBOL,
     capture(3, text.data(), text.size());
 }
 
+static bool is_toggle(void **prompt_table) noexcept {
+    const int saved_errno = errno;
+    static void **const toggle = static_cast<void **>(dlsym(RTLD_DEFAULT, "_ZTV17ToggleValuePrompt"));
+    errno = saved_errno;
+    return toggle && prompt_table == toggle + 2;
+}
+
 static void capture_prompt_refresh(void *prompt, bool choice) noexcept {
     if (prompt_capture_enabled() && !firmware_speaks()) {
         try {
@@ -464,8 +471,14 @@ static void capture_prompt_refresh(void *prompt, bool choice) noexcept {
             } else {
                 // 3.0.1/commercial 2.6: Prompt slot18 returns shared_ptr<Label>,
                 // whose getTTSString(bool) is slot4. Never use this on 3.1.
+                // A ToggleValuePrompt's own label is only its title; the
+                // "title: value" it shows (and 2.6 speaks) is the label its
+                // initContent puts in Prompt's display label, after the
+                // vptr and the content pointer.
                 using GetLabel = std::shared_ptr<void> (*)(void *);
-                auto label = reinterpret_cast<GetLabel>(prompt_table[18])(prompt);
+                auto label = is_toggle(prompt_table)
+                    ? *reinterpret_cast<const std::shared_ptr<void> *>(static_cast<void **>(prompt) + 2)
+                    : reinterpret_cast<GetLabel>(prompt_table[18])(prompt);
                 if (label) {
                     using GetText = std::string (*)(const void *, bool);
                     const auto label_table = *static_cast<void ***>(label.get());
