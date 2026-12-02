@@ -48,13 +48,15 @@ extern "C" bool key_from_firmware(unsigned value, bool character, int state) {
 extern "C" void navigation(void *, const std::string &, bool, bool)
     asm("_ZN9Displayer14navigationEchoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEbb");
 extern "C" void navigation(void *, const std::string &, bool, bool) {}
+extern "C" void app_key(void *, const void *) asm("_ZN7BaseApp5onKeyERKN4Keys5EventE");
+extern "C" void app_key(void *, const void *) {}
 // One key echoing the same paragraph twice, then a second key over the same text.
 extern "C" void navigation_from_firmware() {
-    KeyEvent event{0xf000, false, -1};
-    base_key(nullptr, &event);
+    int event = 1;
+    app_key(nullptr, &event);
     navigation(nullptr, "Second paragraph.", false, false);
     navigation(nullptr, "Second paragraph.", false, false);
-    base_key(nullptr, &event);
+    app_key(nullptr, &event);
     navigation(nullptr, "Second paragraph.", false, false);
 }
 extern "C" void keyboard(void *, const std::string &)

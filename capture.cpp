@@ -1,5 +1,6 @@
 // Shared UI adapter for the NLS speech worker.
 // Never changes Displayer objects or calls a speech engine in an application.
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -25,8 +26,9 @@ __attribute__((visibility("hidden"))) char __libc_single_threaded = 0;
 
 #ifndef NLS_AUDIO_ONLY
 static thread_local unsigned keyboard_sequence __attribute__((tls_model("initial-exec"))) = 0;
-// Each key the app handles; a navigation echo repeated within one key is said once.
-static thread_local unsigned key_generation __attribute__((tls_model("initial-exec"))) = 0;
+// Each key event the app receives; a navigation echo repeated within one key
+// is said once. Key events may arrive on another thread than the echoes.
+static std::atomic<unsigned> key_generation{0};
 #endif
 
 static bool capture(unsigned char kind, const char *text, std::size_t size,
@@ -116,10 +118,19 @@ static bool capture_character(unsigned char kind, wchar_t character) noexcept {
 
 extern "C" bool base_key(void *, const void *)
     asm("_ZN7BaseApp20handleKeyCombinationERK19KeyCombinationEvent");
-extern "C" bool base_key(void *app, const void *event) {
 #ifndef NLS_AUDIO_ONLY
+extern "C" void app_key(void *, const void *) asm("_ZN7BaseApp5onKeyERKN4Keys5EventE");
+extern "C" void app_key(void *app, const void *event) {
+    using Handler = void (*)(void *, const void *);
+    const int saved_errno = errno;
+    const auto original = reinterpret_cast<Handler>(dlsym(RTLD_NEXT, "_ZN7BaseApp5onKeyERKN4Keys5EventE"));
+    errno = saved_errno;
     ++key_generation;
+    if (original) original(app, event);
+}
 #endif
+
+extern "C" bool base_key(void *app, const void *event) {
     using Value = unsigned (*)(const void *);
     using Predicate = bool (*)(const void *);
 #ifndef NLS_AUDIO_ONLY
@@ -378,10 +389,11 @@ EXPORT(navigation, NAVIGATION_SYMBOL,
        (void *self, const std::string &text, bool first, bool second)) {
     if (forwarded<void *, const std::string &, bool, bool>(NAVIGATION_SYMBOL, self, text, first, second)) return;
     auto &last = last_navigation;
-    if (key_generation && last.generation == key_generation && last.size == text.size() &&
+    const unsigned generation = key_generation;
+    if (generation && last.generation == generation && last.size == text.size() &&
         text.size() <= sizeof last.text && std::memcmp(last.text, text.data(), text.size()) == 0) return;
     if (!capture(3, text.data(), text.size())) return;
-    last.generation = text.size() <= sizeof last.text ? key_generation : 0;
+    last.generation = text.size() <= sizeof last.text ? generation : 0;
     last.size = text.size();
     if (last.generation) std::memcpy(last.text, text.data(), text.size());
 }
