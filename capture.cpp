@@ -118,6 +118,15 @@ static bool capture_character(unsigned char kind, wchar_t character) noexcept {
 
 extern "C" bool base_key(void *, const void *)
     asm("_ZN7BaseApp20handleKeyCombinationERK19KeyCombinationEvent");
+#ifdef NLS_AUDIO_ONLY
+static bool audio_client() noexcept {
+    const int saved_errno = errno;
+    static const bool present =
+        dlsym(RTLD_NEXT, "_ZN14libaudioclient20DBusAudioServerProxy15hasActiveOutputEv") != nullptr;
+    errno = saved_errno;
+    return present;
+}
+#endif
 #ifndef NLS_AUDIO_ONLY
 extern "C" void app_key(void *, const void *) asm("_ZN7BaseApp5onKeyERKN4Keys5EventE");
 extern "C" void app_key(void *app, const void *event) {
@@ -156,9 +165,11 @@ extern "C" bool base_key(void *app, const void *event) {
             if (key == 0xf8c0 && !firmware_speaks() && stop_speech()) return true;
         }
 #else
-        // Physical volume is adjusted once by evdev in the worker. Handling
-        // this copy prevents the stock unhandled-key beep through the piezo.
-        if ((key == 114 || key == 115) && headphones_connected() &&
+        // 3.0.1: physical volume is adjusted once by evdev in the worker.
+        // Handling this copy prevents the stock unhandled-key beep through
+        // the piezo. Where the firmware has the audio client (3.1) the keys
+        // stay with it: its audio server sets each output's volume.
+        if ((key == 114 || key == 115) && !audio_client() && headphones_connected() &&
             capture(10, "volume", 6)) return true;
 #endif
     }
@@ -175,15 +186,44 @@ extern "C" bool base_key(void *app, const void *event) {
 // 3.0.1 has no audio client and keeps the stock answer.
 extern "C" bool has_audio(const void *) asm("_ZNK12Capabilities8hasAudioEv");
 extern "C" bool has_audio(const void *capabilities) {
+    if (audio_client()) return true;
     const int saved_errno = errno;
-    static const bool audio_client =
-        dlsym(RTLD_NEXT, "_ZN14libaudioclient20DBusAudioServerProxy15hasActiveOutputEv") != nullptr;
     using Query = bool (*)(const void *);
-    const auto original = audio_client ? nullptr :
-        reinterpret_cast<Query>(dlsym(RTLD_NEXT, "_ZNK12Capabilities8hasAudioEv"));
+    const auto original = reinterpret_cast<Query>(dlsym(RTLD_NEXT, "_ZNK12Capabilities8hasAudioEv"));
     errno = saved_errno;
-    if (audio_client) return true;
     return original ? original(capabilities) : false;
+}
+
+// The volume keys step the active output's volume in the audio server, which
+// says nothing on the eReader. Say each step as the worker said its own:
+// "up" or "down", or "top" or "bottom" when the level stayed where it was.
+// Only an output that can be heard (the headset or Bluetooth) is announced.
+extern "C" void audio_action(void *, int, int, const bool &, const std::int32_t &, const bool &)
+    asm("_ZN14libaudioclient20DBusAudioServerProxy16applyAudioActionENS_12AudioControlENS_11AudioActionERKbRKiS4_");
+extern "C" void audio_action(void *proxy, int control, int action, const bool &silent,
+                             const std::int32_t &value, const bool &other) {
+    using Apply = void (*)(void *, int, int, const bool &, const std::int32_t &, const bool &);
+    using Level = std::int32_t (*)(void *, int);
+    using Query = bool (*)(void *);
+    const int saved_errno = errno;
+    const auto apply = reinterpret_cast<Apply>(dlsym(RTLD_NEXT,
+        "_ZN14libaudioclient20DBusAudioServerProxy16applyAudioActionENS_12AudioControlENS_11AudioActionERKbRKiS4_"));
+    const auto level = reinterpret_cast<Level>(dlsym(RTLD_NEXT,
+        "_ZN14libaudioclient20DBusAudioServerProxy15getAudioControlENS_12AudioControlE"));
+    const auto active = reinterpret_cast<Query>(dlsym(RTLD_NEXT,
+        "_ZN14libaudioclient20DBusAudioServerProxy15hasActiveOutputEv"));
+    errno = saved_errno;
+    if (!apply) return;
+    // Control 0 is the volume; action 0 steps it up and 1 down.
+    const bool step = control == 0 && (action == 0 || action == 1) && !silent && level && active;
+    const std::int32_t before = step ? level(proxy, control) : 0;
+    apply(proxy, control, action, silent, value, other);
+    if (!step || !active(proxy)) return;
+    // The server handles one call after another: this reads the new level.
+    const bool moved = level(proxy, control) != before;
+    const char *text = moved ? (action == 0 ? "up" : "down") : (action == 0 ? "top" : "bottom");
+    capture(10, text, std::strlen(text));
+    errno = saved_errno;
 }
 #endif
 
