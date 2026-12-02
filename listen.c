@@ -657,10 +657,13 @@ int main(int argc, char **argv) {
                 if (!preferences.value[NP_KEYBOARD_ECHO] &&
                     (packet[4] == 2 || packet[4] == 6 || packet[4] == 7)) continue;
                 const long long now = milliseconds();
-                // A visible prompt can refresh twice as an app opens. Keep
-                // real navigation and repeated keyboard characters audible.
-                if (packet[4] == 8 && previous_size == size &&
-                    now - previous_at < 300 && memcmp(previous, packet, size) == 0)
+                // A visible prompt can refresh twice as an app opens, and a
+                // line can be captured as a refresh and as navigation at
+                // once: the same text within 300 ms is said once. Keep
+                // repeated keyboard characters audible.
+                const int keyboard = packet[4] == 2 || packet[4] == 6 || packet[4] == 7;
+                if (!keyboard && previous_size == size && now - previous_at < 300 &&
+                    memcmp(previous + 12, packet + 12, (size_t)size - 12) == 0)
                     continue;
                 memcpy(previous, packet, size);
                 previous_size = size;
