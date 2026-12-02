@@ -161,7 +161,7 @@ extern "C" bool has_audio(const void *) asm("_ZNK12Capabilities8hasAudioEv");
 extern "C" bool has_audio(const void *capabilities) {
     const int saved_errno = errno;
     static const bool audio_client =
-        dlsym(RTLD_DEFAULT, "_ZN14libaudioclient20DBusAudioServerProxy15hasActiveOutputEv") != nullptr;
+        dlsym(RTLD_NEXT, "_ZN14libaudioclient20DBusAudioServerProxy15hasActiveOutputEv") != nullptr;
     using Query = bool (*)(const void *);
     const auto original = audio_client ? nullptr :
         reinterpret_cast<Query>(dlsym(RTLD_NEXT, "_ZNK12Capabilities8hasAudioEv"));
@@ -322,8 +322,9 @@ extern "C" bool prompt_focus(void *prompt) {
 // what to say: these hooks pass its speech calls on instead of capturing.
 static bool firmware_speaks() noexcept {
     const int saved_errno = errno;
+    // RTLD_NEXT: the firmware's audio client (3.1), not the speech adapter's own playMixed.
     static const bool speaks = dlsym(RTLD_DEFAULT, "nls_speech_firmware_speech") &&
-        dlsym(RTLD_DEFAULT, "_ZN14libaudioclient20DBusAudioServerProxy9playMixedENS_15MessagePriorityERKSt6vectorIhSaIhEERKb");
+        dlsym(RTLD_NEXT, "_ZN14libaudioclient20DBusAudioServerProxy9playMixedENS_15MessagePriorityERKSt6vectorIhSaIhEERKb");
     errno = saved_errno;
     return speaks;
 }

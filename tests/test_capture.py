@@ -420,6 +420,19 @@ class CaptureTests(unittest.TestCase):
         self.run_driver('prompt')
         self.assertEqual(self.receive(), (8, 0, 'Time and date'))
 
+    def test_speech_adapter_with_its_own_audio_client_hooks_still_captures_without_firmware_speech(self):
+        # nls-speech's audioclient.cpp is in the same adapter and defines playMixed itself;
+        # the firmware here (3.0.1) has no audio client, so prompts are still captured.
+        extra = self.dir / 'audioclient.cpp'
+        extra.write_text('extern "C" const int nls_speech_firmware_speech = 1;\n'
+                         'extern "C" void mixed() asm("_ZN14libaudioclient20DBusAudioServerProxy9playMixed'
+                         'ENS_15MessagePriorityERKSt6vectorIhSaIhEERKb");\nextern "C" void mixed() {}\n')
+        self.library = self.dir / 'speech-adapter.so'
+        subprocess.run([COMPILER, '-shared', '-fPIC', '-O2', '-fno-rtti', str(ROOT / 'capture.cpp'), str(extra),
+                        '-ldl', '-o', str(self.library)], check=True)
+        self.run_driver('prompt')
+        self.assertEqual(self.receive(), (8, 0, 'Time and date'))
+
     def test_toggle_says_its_value_and_the_new_value_when_flipped(self):
         self.run_driver('toggle')
         self.assertEqual(self.receive(), (8, 0, 'Airplane mode: off'))
