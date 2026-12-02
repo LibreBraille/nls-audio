@@ -33,6 +33,10 @@ static void child_exited(int signal_number) {
 }
 static pid_t speaker;
 static int volume = 32;
+/* 3.1: the firmware's audio server owns the volume of every output; the
+ * worker leaves the keys and the headphone mixer to it and only says the
+ * steps the apps report (capture kind 10). */
+static int firmware_volume;
 static np_preferences preferences;
 static void speak(const unsigned char *text, size_t size, int with_blip);
 static void boundary_beep(void);
@@ -64,6 +68,17 @@ static void announce_volume(int delta) {
     if (delta > 0 && volume == 57) { boundary_beep(); return; }
     const char *text = delta > 0 ? "Volume up" : "Volume down";
     speak((const unsigned char *)text, strlen(text), 1);
+}
+
+/* A volume step the firmware made: "up", "down", or "top"/"bottom" when the
+ * level was already at the end of its range. */
+static void announce_firmware_volume(const unsigned char *step, size_t size) {
+    if ((size == 3 && memcmp(step, "top", 3) == 0) || (size == 6 && memcmp(step, "bottom", 6) == 0)) {
+        boundary_beep(); return;
+    }
+    const char *text = size == 2 && memcmp(step, "up", 2) == 0 ? "Volume up" :
+        size == 4 && memcmp(step, "down", 4) == 0 ? "Volume down" : NULL;
+    if (text) speak((const unsigned char *)text, strlen(text), 1);
 }
 
 static long long milliseconds(void) {
@@ -146,7 +161,7 @@ static void reload_settings(void) {
     np_preferences changed;
     if (np_load(&changed) < 0) { perror("reload settings"); return; }
     if (preferences.value[NP_ENABLED] && !changed.value[NP_ENABLED]) { preferences = changed; stop_queues(255); stop_speech(); }
-    if (changed.value[NP_VOLUME] != volume) (void)apply_volume(changed.value[NP_VOLUME]);
+    if (!firmware_volume && changed.value[NP_VOLUME] != volume) (void)apply_volume(changed.value[NP_VOLUME]);
     preferences = changed;
 }
 
@@ -562,7 +577,9 @@ int main(int argc, char **argv) {
             publish_state();
         }
     }
-    const int keys = speaking ? volume_keys() : -1;
+    const char *owner = getenv("NLS_AUDIO_FIRMWARE_VOLUME");
+    firmware_volume = owner && strcmp(owner, "1") == 0;
+    const int keys = speaking && !firmware_volume ? volume_keys() : -1;
     int held = 0;
     long long repeat_at = 0;
     unsigned char previous[4108];
@@ -644,6 +661,10 @@ int main(int argc, char **argv) {
         if (speaking) {
             if (packet[4] == 11) {
                 if (size == 27 && memcmp(packet + 12, "reload-settings", 15) == 0) reload_settings();
+                continue;
+            }
+            if (packet[4] == 10) {
+                if (firmware_volume) announce_firmware_volume(packet + 12, (size_t)size - 12);
                 continue;
             }
             if (packet[4] == 9) {
