@@ -190,6 +190,8 @@ start() {
     speech_adapter=
     if [ -x "$root/opt/bin/nls-speech" ]; then
         speech_adapter=$("$root/opt/bin/nls-speech" preload 2>/dev/null) || speech_adapter=
+        # Speech's settings that must be right before the apps read them.
+        [ -z "$speech_adapter" ] || "$root/opt/bin/nls-speech" prepare || :
     fi
     settings_adapter=
     if [ -x "$root/opt/bin/enhanced-speech-settings" ]; then
