@@ -45,6 +45,20 @@ extern "C" bool key_from_firmware(unsigned value, bool character, int state) {
     KeyEvent event{value, character, state};
     return base_key(nullptr, &event);
 }
+extern "C" void navigation(void *, const std::string &, bool, bool)
+    asm("_ZN9Displayer14navigationEchoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEbb");
+extern "C" void navigation(void *, const std::string &, bool, bool) {}
+extern "C" void app_key(void *, const void *) asm("_ZN7BaseApp5onKeyERKN4Keys5EventE");
+extern "C" void app_key(void *, const void *) {}
+// One key echoing the same paragraph twice, then a second key over the same text.
+extern "C" void navigation_from_firmware() {
+    int event = 1;
+    app_key(nullptr, &event);
+    navigation(nullptr, "Second paragraph.", false, false);
+    navigation(nullptr, "Second paragraph.", false, false);
+    app_key(nullptr, &event);
+    navigation(nullptr, "Second paragraph.", false, false);
+}
 extern "C" void keyboard(void *, const std::string &)
     asm("_ZN9Displayer12keyboardEchoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE");
 extern "C" void keyboard(void *, const std::string &) {}
@@ -138,7 +152,9 @@ static std::shared_ptr<Label> get_label(void *object) {
     return static_cast<TestPrompt *>(object)->label;
 }
 extern "C" bool refresh(void *, bool) asm("_ZN6Prompt14refreshDisplayEb");
+static bool refresh_toggle(void *);
 extern "C" bool refresh(void *object, bool) {
+    if (refresh_toggle(object)) return true;
     auto *prompt = static_cast<TestPrompt *>(object);
     ++prompt->calls;
     return prompt->visible;
@@ -186,6 +202,66 @@ extern "C" int choice_from_firmware(const std::string &mode) {
     if (prompt.calls != 0 || prompt.choice_calls != expected || !prompt.choice_forced ||
         prompt.label.use_count() != 1 || (!prompt.visible && prompt.value_calls != 0)) return 26;
     return 0;
+}
+// 3.0.1 ToggleValuePrompt: getLabel is the title; the display label after
+// the vptr and the content pointer reads "title: value".
+extern "C" void *toggle_vtable[21] asm("_ZTV17ToggleValuePrompt");
+void *toggle_vtable[21];
+struct TogglePrompt {
+    void **vtable;
+    void *content;
+    std::shared_ptr<Label> display, title;
+    unsigned calls;
+    bool visible;
+};
+static std::shared_ptr<Label> toggle_title(void *object) { return static_cast<TogglePrompt *>(object)->title; }
+static bool refresh_toggle(void *object) {
+    auto &prompt = *static_cast<TogglePrompt *>(object);
+    if (prompt.vtable != toggle_vtable + 2) return false;
+    ++prompt.calls;
+    return true;
+}
+extern "C" int toggle_from_firmware(const std::string &) {
+    toggle_vtable[2 + 18] = reinterpret_cast<void *>(&toggle_title);
+    TogglePrompt prompt{toggle_vtable + 2, nullptr, std::make_shared<Label>(), std::make_shared<Label>(), 0, true};
+    prompt.title->text = "format markers";
+    prompt.display->text = "format markers: off";
+    if (!refresh(&prompt, false)) return 28;
+    prompt.display = std::make_shared<Label>(); prompt.display->text = "format markers: on";
+    if (!refresh(&prompt, false)) return 28;
+    return prompt.display.use_count() == 1 && prompt.title.use_count() == 1 ? 0 : 29;
+}
+// Displayer: echo flag bytes, then the keyboard echo mode. 2.6 has the
+// setting (and setPhraseVoice); 3.0.1 has neither.
+struct FakeDisplayer { unsigned char flags[8]; int keyboard_echo; };
+static FakeDisplayer displayer;
+extern "C" void *displayer_instance() asm("_ZN9Displayer11getInstanceEv");
+extern "C" void *displayer_instance() { return &displayer; }
+#ifdef NLS_FIXTURE_PHRASE_VOICE
+extern "C" void set_phrase_voice(void *, const std::string &)
+    asm("_ZN9Displayer14setPhraseVoiceERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE");
+extern "C" void set_phrase_voice(void *, const std::string &) {}
+#endif
+extern "C" int keyboard_echo_mode_after_prompt(int initial) {
+    displayer.keyboard_echo = initial;
+    void *vtable[19]{};
+    vtable[18] = reinterpret_cast<void *>(&get_label);
+    TestPrompt prompt{vtable, std::make_shared<Label>(), 0, true};
+    refresh(&prompt, false);
+    return displayer.keyboard_echo;
+}
+// EditPrompt::keyboardEcho and its interface thunk (this - 108 on 3.0.1).
+static unsigned stock_word_echoes;
+extern "C" void edit_echo(void *, const std::string &) asm("_ZN10EditPrompt12keyboardEchoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE");
+extern "C" void edit_echo(void *, const std::string &) { ++stock_word_echoes; }
+extern "C" void edit_echo_thunk(void *, const std::string &) asm("_ZThn108_N10EditPrompt12keyboardEchoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE");
+extern "C" void edit_echo_thunk(void *object, const std::string &text) { edit_echo(static_cast<char *>(object) - 108, text); }
+extern "C" int word_echo_from_firmware(const std::string &mode) {
+    unsigned char prompt[0x200] = {};
+    prompt[0x70] = mode == "word-echo-password";
+    prompt[0x9e] = mode == "word-echo-native";
+    edit_echo_thunk(prompt + 108, "ab");
+    return mode == "word-echo-native" ? (stock_word_echoes == 1 ? 0 : 27) : (stock_word_echoes == 0 ? 0 : 27);
 }
 extern "C" int prompt_from_firmware(bool visible) {
     void *vtable[19]{};
@@ -239,12 +315,21 @@ extern "C" int braille_from_firmware(const std::string &);
 extern "C" int outer_from_firmware(const std::string &);
 extern "C" void character_from_firmware();
 extern "C" int prompt_from_firmware(bool);
+extern "C" int word_echo_from_firmware(const std::string &);
 extern "C" int prompt_sequence(const std::string &);
 extern "C" int choice_from_firmware(const std::string &);
+extern "C" int toggle_from_firmware(const std::string &);
+extern "C" int keyboard_echo_mode_after_prompt(int);
+extern "C" void navigation_from_firmware();
 extern "C" bool key_from_firmware(unsigned, bool, int);
 int main(int argc, char **argv) {
     if (argc > 1 && std::string(argv[1]).find("choice-") == 0)
         return choice_from_firmware(std::string(argv[1]));
+    if (argc > 1 && std::string(argv[1]).find("echo-mode-") == 0)
+        return keyboard_echo_mode_after_prompt(std::stoi(std::string(argv[1]).substr(10)));
+    if (argc > 1 && std::string(argv[1]) == "navigation-twice") { navigation_from_firmware(); return 0; }
+    if (argc > 1 && std::string(argv[1]) == "toggle")
+        return toggle_from_firmware(std::string(argv[1]));
     if (argc > 1 && std::string(argv[1]).find("outer-key-") == 0)
         return outer_from_firmware(std::string(argv[1]));
     if (argc > 1 && std::string(argv[1]).find("braille-key-") == 0)
@@ -258,11 +343,13 @@ int main(int argc, char **argv) {
     if (argc > 1 && std::string(argv[1]).find("key-") == 0) {
         const std::string key(argv[1]);
         const unsigned value = key.find("key-rate-up") == 0 ? 0xf890 : key == "key-rate-down" ? 0xf882 :
+            key == "key-stop-speech" ? 0xf8c0 :
             key == "key-volume-down" ? 114 : key == "key-other" ? 116 : 115;
         const int state = key.find("release") != std::string::npos ? 3 : key.find("held") != std::string::npos ? 2 : -1;
         const bool handled = key_from_firmware(value, key == "key-character", state);
         return handled ? 10 : 0;
     }
+    if (argc > 1 && std::string(argv[1]).find("word-echo") == 0) return word_echo_from_firmware(argv[1]);
     if (argc > 1 && std::string(argv[1]) == "prompt") return prompt_from_firmware(true);
     if (argc > 1 && std::string(argv[1]) == "hidden-prompt") return prompt_from_firmware(false);
     errno = EDOM;
@@ -289,6 +376,10 @@ class CaptureTests(unittest.TestCase):
         cls.no_choice_getter.mkdir()
         subprocess.run([COMPILER, '-shared', '-fPIC', '-O2', '-DNLS_FIXTURE_NO_CHOICE_GETTER',
                         str(cls.dir / 'firmware.cpp'), '-o', str(cls.no_choice_getter / 'libfixture.so')], check=True)
+        cls.with_settings = cls.dir / 'with-settings'
+        cls.with_settings.mkdir()
+        subprocess.run([COMPILER, '-shared', '-fPIC', '-O2', '-DNLS_FIXTURE_PHRASE_VOICE',
+                        str(cls.dir / 'firmware.cpp'), '-o', str(cls.with_settings / 'libfixture.so')], check=True)
         subprocess.run([COMPILER, str(cls.dir / 'driver.cpp'), '-L' + str(cls.dir),
                         '-Wl,-rpath,' + str(cls.dir), '-lfixture',
                         '-o', str(cls.dir / 'driver')], check=True)
@@ -405,9 +496,51 @@ class CaptureTests(unittest.TestCase):
         self.run_driver('prompt')
         self.assertEqual(self.receive(), (8, 0, 'Time and date'))
 
+    def test_speech_adapter_with_its_own_audio_client_hooks_still_captures_without_firmware_speech(self):
+        # nls-speech's audioclient.cpp is in the same adapter and defines playMixed itself;
+        # the firmware here (3.0.1) has no audio client, so prompts are still captured.
+        extra = self.dir / 'audioclient.cpp'
+        extra.write_text('extern "C" const int nls_speech_firmware_speech = 1;\n'
+                         'extern "C" void mixed() asm("_ZN14libaudioclient20DBusAudioServerProxy9playMixed'
+                         'ENS_15MessagePriorityERKSt6vectorIhSaIhEERKb");\nextern "C" void mixed() {}\n')
+        self.library = self.dir / 'speech-adapter.so'
+        subprocess.run([COMPILER, '-shared', '-fPIC', '-O2', '-fno-rtti', str(ROOT / 'capture.cpp'), str(extra),
+                        '-ldl', '-o', str(self.library)], check=True)
+        self.run_driver('prompt')
+        self.assertEqual(self.receive(), (8, 0, 'Time and date'))
+
+    def test_edit_field_keyboard_echo_is_captured_where_the_firmware_does_not_speak_it(self):
+        self.run_driver('word-echo')
+        self.assertEqual(self.receive(), (6, 0, 'ab'))
+
+    def test_edit_field_keyboard_echo_keeps_password_silence_and_native_echo(self):
+        for mode in ('word-echo-password', 'word-echo-native'):
+            with self.subTest(mode=mode):
+                self.run_driver(mode)
+                with self.assertRaises(socket.timeout):
+                    self.listener.recv(8192)
+
     def test_native_choice_override_announces_title_and_selected_display_label(self):
         self.run_driver('choice-visible')
         self.assertEqual(self.receive(), (8, 0, 'Synthesizer: eSpeak'))
+
+    def test_keyboard_echo_defaults_to_words_without_firmware_settings(self):
+        # The driver exits with the Displayer's keyboard echo mode after a prompt refresh.
+        for mode, fixture, expected in [('echo-mode-0', None, 1), ('echo-mode-2', None, 2),
+                                        ('echo-mode-0', self.with_settings, 0)]:
+            with self.subTest(mode=mode, settings=fixture is not None):
+                self.run_driver(mode, fixture=fixture, expected=expected)
+                self.receive()
+
+    def test_navigation_echo_repeated_within_one_key_is_captured_once(self):
+        self.run_driver('navigation-twice')
+        self.assertEqual([self.receive() for _ in range(2)], [(3, 0, 'Second paragraph.')] * 2)
+        with self.assertRaises(socket.timeout): self.listener.recv(8192)
+
+    def test_toggle_announces_title_and_value_and_its_flip(self):
+        self.run_driver('toggle')
+        self.assertEqual([self.receive() for _ in range(2)],
+                         [(8, 0, 'format markers: off'), (8, 0, 'format markers: on')])
 
     def test_choice_missing_public_getter_falls_back_to_title(self):
         self.run_driver('choice-visible', fixture=self.no_choice_getter)
@@ -519,6 +652,11 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(self.receive(), (9, 0, 'rate-up'))
         self.run_driver('key-rate-down', expected=10)
         self.assertEqual(self.receive(), (9, 0, 'rate-down'))
+
+    def test_stop_speech_key_stops_every_queue_without_firmware_speech(self):
+        self.run_driver('key-stop-speech', expected=10)
+        packet = self.listener.recv(8192)
+        self.assertEqual(packet[:8], b'NLA1\x0e\x00\xff\x00')
 
     def test_rate_hold_and_release_do_not_apply_an_extra_step(self):
         self.run_driver('key-rate-up-held')

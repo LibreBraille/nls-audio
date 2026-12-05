@@ -1,5 +1,6 @@
 // Shared UI adapter for the NLS speech worker.
 // Never changes Displayer objects or calls a speech engine in an application.
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -25,6 +26,9 @@ __attribute__((visibility("hidden"))) char __libc_single_threaded = 0;
 
 #ifndef NLS_AUDIO_ONLY
 static thread_local unsigned keyboard_sequence __attribute__((tls_model("initial-exec"))) = 0;
+// Each key event the app receives; a navigation echo repeated within one key
+// is said once. Key events may arrive on another thread than the echoes.
+static std::atomic<unsigned> key_generation{0};
 #endif
 
 static bool capture(unsigned char kind, const char *text, std::size_t size,
@@ -65,6 +69,33 @@ static bool capture(unsigned char kind, const char *text, std::size_t size,
 }
 
 #ifndef NLS_AUDIO_ONLY
+// Kind 14 stops the worker's queues; byte 6 255 is every queue.
+static bool stop_speech() noexcept {
+    const int saved_errno = errno;
+    const char *path = std::getenv("NLS_AUDIO_CAPTURE_SOCKET");
+    if (!path || !*path) path = "/run/nls-audio/capture.sock";
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    const std::size_t path_size = strnlen(path, sizeof(address.sun_path));
+    bool delivered = false;
+    if (path_size < sizeof(address.sun_path)) {
+        std::memcpy(address.sun_path, path, path_size + 1);
+        const int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (fd >= 0) {
+            unsigned char packet[12] = {'N', 'L', 'A', '1', 14, 0, 255, 0};
+            delivered = sendto(fd, packet, sizeof packet, MSG_DONTWAIT | MSG_NOSIGNAL,
+                               reinterpret_cast<const sockaddr *>(&address),
+                               offsetof(sockaddr_un, sun_path) + path_size + 1) == sizeof packet;
+            close(fd);
+        }
+    }
+    errno = saved_errno;
+    return delivered;
+}
+static bool firmware_speaks() noexcept;
+#endif
+
+#ifndef NLS_AUDIO_ONLY
 static bool capture_character(unsigned char kind, wchar_t character) noexcept {
     const auto value = static_cast<std::uint32_t>(character);
     if (!value || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff)) return false;
@@ -87,6 +118,27 @@ static bool capture_character(unsigned char kind, wchar_t character) noexcept {
 
 extern "C" bool base_key(void *, const void *)
     asm("_ZN7BaseApp20handleKeyCombinationERK19KeyCombinationEvent");
+#ifdef NLS_AUDIO_ONLY
+static bool audio_client() noexcept {
+    const int saved_errno = errno;
+    static const bool present =
+        dlsym(RTLD_NEXT, "_ZN14libaudioclient20DBusAudioServerProxy15hasActiveOutputEv") != nullptr;
+    errno = saved_errno;
+    return present;
+}
+#endif
+#ifndef NLS_AUDIO_ONLY
+extern "C" void app_key(void *, const void *) asm("_ZN7BaseApp5onKeyERKN4Keys5EventE");
+extern "C" void app_key(void *app, const void *event) {
+    using Handler = void (*)(void *, const void *);
+    const int saved_errno = errno;
+    const auto original = reinterpret_cast<Handler>(dlsym(RTLD_NEXT, "_ZN7BaseApp5onKeyERKN4Keys5EventE"));
+    errno = saved_errno;
+    ++key_generation;
+    if (original) original(app, event);
+}
+#endif
+
 extern "C" bool base_key(void *app, const void *event) {
     using Value = unsigned (*)(const void *);
     using Predicate = bool (*)(const void *);
@@ -108,11 +160,16 @@ extern "C" bool base_key(void *app, const void *event) {
         if (state && state(event) == -1) {
             if (key == 0xf890 && capture(9, "rate-up", 7)) return true;
             if (key == 0xf882 && capture(9, "rate-down", 9)) return true;
+            // StopTTS (Enter+Backspace) where the firmware has no speech of
+            // its own to stop (3.0.1): stop every queue in the worker.
+            if (key == 0xf8c0 && !firmware_speaks() && stop_speech()) return true;
         }
 #else
-        // Physical volume is adjusted once by evdev in the worker. Handling
-        // this copy prevents the stock unhandled-key beep through the piezo.
-        if ((key == 114 || key == 115) && headphones_connected() &&
+        // 3.0.1: physical volume is adjusted once by evdev in the worker.
+        // Handling this copy prevents the stock unhandled-key beep through
+        // the piezo. Where the firmware has the audio client (3.1) the keys
+        // stay with it: its audio server sets each output's volume.
+        if ((key == 114 || key == 115) && !audio_client() && headphones_connected() &&
             capture(10, "volume", 6)) return true;
 #endif
     }
@@ -120,6 +177,55 @@ extern "C" bool base_key(void *app, const void *event) {
         "_ZN7BaseApp20handleKeyCombinationERK19KeyCombinationEvent"));
     return original ? original(app, event) : false;
 }
+
+#ifdef NLS_AUDIO_ONLY
+// The firmware gives the eReader (model 5) no audio. 3.1's audio server plays
+// to the headset and Bluetooth, so report audio in every process with the
+// audio client, the server included: its hasActiveOutput then answers from the
+// active device, and the apps offer audiobooks and Bluetooth audio pairing.
+// 3.0.1 has no audio client and keeps the stock answer.
+extern "C" bool has_audio(const void *) asm("_ZNK12Capabilities8hasAudioEv");
+extern "C" bool has_audio(const void *capabilities) {
+    if (audio_client()) return true;
+    const int saved_errno = errno;
+    using Query = bool (*)(const void *);
+    const auto original = reinterpret_cast<Query>(dlsym(RTLD_NEXT, "_ZNK12Capabilities8hasAudioEv"));
+    errno = saved_errno;
+    return original ? original(capabilities) : false;
+}
+
+// The volume keys step the active output's volume in the audio server, which
+// says nothing on the eReader. Say each step as the worker said its own:
+// "up" or "down", or "top" or "bottom" when the level stayed where it was.
+// Only an output that can be heard (the headset or Bluetooth) is announced.
+extern "C" void audio_action(void *, int, int, const bool &, const std::int32_t &, const bool &)
+    asm("_ZN14libaudioclient20DBusAudioServerProxy16applyAudioActionENS_12AudioControlENS_11AudioActionERKbRKiS4_");
+extern "C" void audio_action(void *proxy, int control, int action, const bool &silent,
+                             const std::int32_t &value, const bool &other) {
+    using Apply = void (*)(void *, int, int, const bool &, const std::int32_t &, const bool &);
+    using Level = std::int32_t (*)(void *, int);
+    using Query = bool (*)(void *);
+    const int saved_errno = errno;
+    const auto apply = reinterpret_cast<Apply>(dlsym(RTLD_NEXT,
+        "_ZN14libaudioclient20DBusAudioServerProxy16applyAudioActionENS_12AudioControlENS_11AudioActionERKbRKiS4_"));
+    const auto level = reinterpret_cast<Level>(dlsym(RTLD_NEXT,
+        "_ZN14libaudioclient20DBusAudioServerProxy15getAudioControlENS_12AudioControlE"));
+    const auto active = reinterpret_cast<Query>(dlsym(RTLD_NEXT,
+        "_ZN14libaudioclient20DBusAudioServerProxy15hasActiveOutputEv"));
+    errno = saved_errno;
+    if (!apply) return;
+    // Control 0 is the volume; action 0 steps it up and 1 down.
+    const bool step = control == 0 && (action == 0 || action == 1) && !silent && level && active;
+    const std::int32_t before = step ? level(proxy, control) : 0;
+    apply(proxy, control, action, silent, value, other);
+    if (!step || !active(proxy)) return;
+    // The server handles one call after another: this reads the new level.
+    const bool moved = level(proxy, control) != before;
+    const char *text = moved ? (action == 0 ? "up" : "down") : (action == 0 ? "top" : "bottom");
+    capture(10, text, std::strlen(text));
+    errno = saved_errno;
+}
+#endif
 
 #ifndef NLS_AUDIO_ONLY
 // Private editor ABI is pinned by nls-editor-runtime. The donor password / 
@@ -267,40 +373,116 @@ extern "C" bool prompt_focus(void *prompt) {
     extern "C" void name args noexcept asm(symbol); \
     extern "C" void name args noexcept
 
-EXPORT(phrase, "_ZN9Displayer11speakPhraseERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEbbS7_j",
-       (void *, const std::string &text, bool announce, bool flush,
-        const std::string &, unsigned)) {
+// nls-speech's audio client part (audioclient.cpp, beside this file in the
+// speech adapter) takes 3.1's own speech requests. Then the firmware decides
+// what to say: these hooks pass its speech calls on instead of capturing.
+static bool firmware_speaks() noexcept {
+    const int saved_errno = errno;
+    // RTLD_NEXT: the firmware's audio client (3.1), not the speech adapter's own playMixed.
+    static const bool speaks = dlsym(RTLD_DEFAULT, "nls_speech_firmware_speech") &&
+        dlsym(RTLD_NEXT, "_ZN14libaudioclient20DBusAudioServerProxy9playMixedENS_15MessagePriorityERKSt6vectorIhSaIhEERKb");
+    errno = saved_errno;
+    return speaks;
+}
+template <typename... Args>
+static bool forwarded(const char *symbol, Args... args) noexcept {
+    if (!firmware_speaks()) return false;
+    const int saved_errno = errno;
+    using Original = void (*)(Args...);
+    const auto original = reinterpret_cast<Original>(dlsym(RTLD_NEXT, symbol));
+    errno = saved_errno;
+    if (original) original(args...);
+    return true;
+}
+#define PHRASE_SYMBOL "_ZN9Displayer11speakPhraseERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEbbS7_j"
+#define CHARACTER_SYMBOL "_ZN9Displayer9speakCharEwbRKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEb"
+#define NAVIGATION_SYMBOL "_ZN9Displayer14navigationEchoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEbb"
+#define PAN_SYMBOL "_ZN9Displayer8speakPanERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"
+#define ROUTING_SYMBOL "_ZN9Displayer16speakRoutingWordERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"
+#define KEYBOARD_SYMBOL "_ZN9Displayer12keyboardEchoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"
+#define DELETION_SYMBOL "_ZN9Displayer10echoDeleteERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"
+#define AUDIO_LABEL_SYMBOL "_ZN9Displayer14playAudioLabelERK7HWLabelb"
+#define PRIORITY_AUDIO_LABEL_SYMBOL "_ZN9Displayer14playAudioLabelEN14libaudioclient15MessagePriorityERK7HWLabelb"
+#define NAVIGATION_31_SYMBOL "_ZN9Displayer14navigationEchoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEbbb"
+
+EXPORT(phrase, PHRASE_SYMBOL,
+       (void *self, const std::string &text, bool announce, bool flush,
+        const std::string &voice, unsigned id)) {
+    if (forwarded<void *, const std::string &, bool, bool, const std::string &, unsigned>(
+            PHRASE_SYMBOL, self, text, announce, flush, voice, id)) return;
     capture(1, text.data(), text.size(), (announce ? 1 : 0) | (flush ? 2 : 0));
 }
 
-EXPORT(character, "_ZN9Displayer9speakCharEwbRKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEb",
-       (void *, wchar_t character, bool, const std::string &, bool)) {
+EXPORT(character, CHARACTER_SYMBOL,
+       (void *self, wchar_t character, bool announce, const std::string &voice, bool flush)) {
+    if (forwarded<void *, wchar_t, bool, const std::string &, bool>(
+            CHARACTER_SYMBOL, self, character, announce, voice, flush)) return;
     (void)capture_character(2, character);
 }
 
-EXPORT(navigation, "_ZN9Displayer14navigationEchoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEbb",
-       (void *, const std::string &text, bool, bool)) {
-    capture(3, text.data(), text.size());
+// 3.0.1's document reader echoes the paragraph twice for one thumb key
+// (panning back to its start); say it once. A second key press over the
+// same text (moving across "ll") is still said.
+struct NavigationEcho { unsigned generation; std::size_t size; char text[256]; };
+static thread_local NavigationEcho last_navigation __attribute__((tls_model("initial-exec"))) = {};
+EXPORT(navigation, NAVIGATION_SYMBOL,
+       (void *self, const std::string &text, bool first, bool second)) {
+    if (forwarded<void *, const std::string &, bool, bool>(NAVIGATION_SYMBOL, self, text, first, second)) return;
+    auto &last = last_navigation;
+    const unsigned generation = key_generation;
+    if (generation && last.generation == generation && last.size == text.size() &&
+        text.size() <= sizeof last.text && std::memcmp(last.text, text.data(), text.size()) == 0) return;
+    if (!capture(3, text.data(), text.size())) return;
+    last.generation = text.size() <= sizeof last.text ? generation : 0;
+    last.size = text.size();
+    if (last.generation) std::memcpy(last.text, text.data(), text.size());
 }
 
-EXPORT(pan, "_ZN9Displayer8speakPanERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE",
-       (void *, const std::string &text)) {
+EXPORT(pan, PAN_SYMBOL, (void *self, const std::string &text)) {
+    if (forwarded<void *, const std::string &>(PAN_SYMBOL, self, text)) return;
     capture(4, text.data(), text.size());
 }
 
-EXPORT(routing, "_ZN9Displayer16speakRoutingWordERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE",
-       (void *, const std::string &text)) {
+EXPORT(routing, ROUTING_SYMBOL, (void *self, const std::string &text)) {
+    if (forwarded<void *, const std::string &>(ROUTING_SYMBOL, self, text)) return;
     capture(5, text.data(), text.size());
 }
 
-EXPORT(keyboard, "_ZN9Displayer12keyboardEchoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE",
-       (void *, const std::string &text)) {
+EXPORT(keyboard, KEYBOARD_SYMBOL, (void *self, const std::string &text)) {
+    if (forwarded<void *, const std::string &>(KEYBOARD_SYMBOL, self, text)) return;
     capture(6, text.data(), text.size());
 }
 
-EXPORT(deletion, "_ZN9Displayer10echoDeleteERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE",
-       (void *, const std::string &text)) {
+EXPORT(deletion, DELETION_SYMBOL, (void *self, const std::string &text)) {
+    if (forwarded<void *, const std::string &>(DELETION_SYMBOL, self, text)) return;
     capture(7, text.data(), text.size());
+}
+
+// An edit field's keyboard echo (the word or character the firmware chose,
+// passed to EditPrompt::keyboardEcho, called through its interface thunk).
+// 3.0.1 speaks it only when the prompt's flag +0x9e is set, which nothing
+// sets there: capture it unless the prompt suppresses spoken input (+0x70);
+// nls-speech's keyboard echo setting decides in the worker.
+#define EDIT_ECHO_SYMBOL "_ZN10EditPrompt12keyboardEchoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"
+#define EDIT_ECHO_THUNK_301 "_ZThn108_N10EditPrompt12keyboardEchoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"
+static void edit_echo(void *self, const unsigned char *prompt, const std::string &text, const char *symbol) noexcept {
+    if (forwarded<void *, const std::string &>(symbol, self, text)) return;
+    if (prompt[0x70]) return;
+    if (prompt[0x9e]) {
+        const int saved_errno = errno;
+        using Echo = void (*)(void *, const std::string &);
+        const auto original = reinterpret_cast<Echo>(dlsym(RTLD_NEXT, symbol));
+        errno = saved_errno;
+        if (original) original(self, text);
+        return;
+    }
+    capture(6, text.data(), text.size());
+}
+EXPORT(edit_keyboard, EDIT_ECHO_SYMBOL, (void *self, const std::string &text)) {
+    edit_echo(self, static_cast<const unsigned char *>(self), text, EDIT_ECHO_SYMBOL);
+}
+EXPORT(edit_keyboard_thunk, EDIT_ECHO_THUNK_301, (void *self, const std::string &text)) {
+    edit_echo(self, static_cast<const unsigned char *>(self) - 108, text, EDIT_ECHO_THUNK_301);
 }
 
 static void capture_hw_label(const void *label, bool flush) noexcept {
@@ -322,21 +504,54 @@ static void capture_hw_label(const void *label, bool flush) noexcept {
 // In 3.1 these replace speakPhrase/speakChar, including labels containing a
 // single Unicode character. Neither overload forwards to native audio after
 // capture, so a call through the default-priority overload is delivered once.
-EXPORT(audio_label, "_ZN9Displayer14playAudioLabelERK7HWLabelb",
-       (void *, const void *label, bool flush)) {
+EXPORT(audio_label, AUDIO_LABEL_SYMBOL, (void *self, const void *label, bool flush)) {
+    if (forwarded<void *, const void *, bool>(AUDIO_LABEL_SYMBOL, self, label, flush)) return;
     capture_hw_label(label, flush);
 }
-EXPORT(priority_audio_label, "_ZN9Displayer14playAudioLabelEN14libaudioclient15MessagePriorityERK7HWLabelb",
-       (void *, int, const void *label, bool flush)) {
+EXPORT(priority_audio_label, PRIORITY_AUDIO_LABEL_SYMBOL,
+       (void *self, int priority, const void *label, bool flush)) {
+    if (forwarded<void *, int, const void *, bool>(PRIORITY_AUDIO_LABEL_SYMBOL, self, priority, label, flush)) return;
     capture_hw_label(label, flush);
 }
-EXPORT(navigation_31, "_ZN9Displayer14navigationEchoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEbbb",
-       (void *, const std::string &text, bool, bool, bool)) {
+EXPORT(navigation_31, NAVIGATION_31_SYMBOL,
+       (void *self, const std::string &text, bool first, bool second, bool third)) {
+    if (forwarded<void *, const std::string &, bool, bool, bool>(
+            NAVIGATION_31_SYMBOL, self, text, first, second, third)) return;
     capture(3, text.data(), text.size());
 }
 
+static bool is_toggle(void **prompt_table) noexcept {
+    const int saved_errno = errno;
+    static void **const toggle = static_cast<void **>(dlsym(RTLD_DEFAULT, "_ZTV17ToggleValuePrompt"));
+    errno = saved_errno;
+    return toggle && prompt_table == toggle + 2;
+}
+
+// 3.0.1 has no speech settings: Displayer's keyboard echo mode (the int at
+// +8, after the echo flags; 0 off, 1 words, 2 characters, 3 both) stays 0,
+// so its editors never echo a typed word. Give it 2.6's and 3.1's default,
+// words; nls-speech's keyboard echo setting still decides in the worker.
+// 2.6, which has the setting (and Displayer::setPhraseVoice), is left alone.
+static bool apply_word_echo() noexcept {
+    const int saved_errno = errno;
+    using GetInstance = void *(*)();
+    const auto get_instance = reinterpret_cast<GetInstance>(dlsym(RTLD_DEFAULT, "_ZN9Displayer11getInstanceEv"));
+    const bool has_settings = dlsym(RTLD_DEFAULT,
+        "_ZN9Displayer14setPhraseVoiceERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE") != nullptr;
+    errno = saved_errno;
+    if (!get_instance || has_settings) return false;
+    auto &mode = *reinterpret_cast<int *>(static_cast<char *>(get_instance()) + 8);
+    if (mode == 0) mode = 1;
+    return true;
+}
+static void default_word_echo() noexcept {
+    static const bool applied = apply_word_echo();
+    (void)applied;
+}
+
 static void capture_prompt_refresh(void *prompt, bool choice) noexcept {
-    if (prompt_capture_enabled()) {
+    if (prompt_capture_enabled() && !firmware_speaks()) {
+        if (!hw_label_text()) default_word_echo();
         try {
             const auto prompt_table = *static_cast<void ***>(prompt);
             std::string text;
@@ -347,8 +562,14 @@ static void capture_prompt_refresh(void *prompt, bool choice) noexcept {
             } else {
                 // 3.0.1/commercial 2.6: Prompt slot18 returns shared_ptr<Label>,
                 // whose getTTSString(bool) is slot4. Never use this on 3.1.
+                // A ToggleValuePrompt's own label is only its title; the
+                // "title: value" it shows (and 2.6 speaks) is the label its
+                // initContent puts in Prompt's display label, after the
+                // vptr and the content pointer.
                 using GetLabel = std::shared_ptr<void> (*)(void *);
-                auto label = reinterpret_cast<GetLabel>(prompt_table[18])(prompt);
+                auto label = is_toggle(prompt_table)
+                    ? *reinterpret_cast<const std::shared_ptr<void> *>(static_cast<void **>(prompt) + 2)
+                    : reinterpret_cast<GetLabel>(prompt_table[18])(prompt);
                 if (label) {
                     using GetText = std::string (*)(const void *, bool);
                     const auto label_table = *static_cast<void ***>(label.get());

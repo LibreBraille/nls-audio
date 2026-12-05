@@ -98,7 +98,8 @@ static void ensure_stream(void){
  stream=pa_stream_new(context,"private worker speech",&ss,NULL);if(!stream){die("stream new");return;}
  pa_stream_set_state_callback(stream,state_cb,NULL);pa_stream_set_write_callback(stream,write_cb,NULL);
  pa_buffer_attr b={.maxlength=(uint32_t)-1,.tlength=(uint32_t)pa_usec_to_bytes(20000,&ss),.prebuf=(uint32_t)-1,.minreq=(uint32_t)-1,.fragsize=(uint32_t)-1};
- if(pa_stream_connect_playback(stream,"alsa_output.0.HiFi__hw_0__sink",&b,PA_STREAM_START_CORKED|PA_STREAM_ADJUST_LATENCY,NULL,NULL)<0)die("stream connect");
+ /* The default sink follows the audio server: headset or Bluetooth. */
+ if(pa_stream_connect_playback(stream,NULL,&b,PA_STREAM_START_CORKED|PA_STREAM_ADJUST_LATENCY,NULL,NULL)<0)die("stream connect");
 }
 static void input_io(pa_mainloop_api *a,pa_io_event *e,int fd,pa_io_event_flags_t flags,void *userdata){
  (void)a;(void)e;(void)flags;struct job *j=userdata;if(j!=current||resetting||j->pcm<0||fd!=j->pcm||j->eof)return;

@@ -1,0 +1,9 @@
+# Stock eReader keymaps that keys/*.keys additions are known to fit: firmware sha256 file
+3.0.1 7b8e44592b1a93f8025e525934db24105c6921b2fe5e77a5ec224001a4c1b94b keymap_baker.xml
+3.0.1 825ce084672cf4ef452d65e5ca638caeae27879fa1897bbe7da9e478e6fff4f7 keymap_BaseApp.xml
+3.0.1 7e1f0ee154e648ca2c57dcbf47ae765bc9d412c76fd8641e693c68d94ef86ae8 keymap_content_reader.xml
+3.0.1 e6d5a5b643495b8bf55a3c085431f19e206804244be8483adb1e79fdbbc163eb keymap_ui_toolbox.xml
+3.1.0 cd88c044c787985897c1ac80d7f0889f497afe7c26948ee900f4bbfdd95411a5 keymap_baker.xml
+3.1.0 b568150071e81c6053594d4c7159a482c9d7f181cebcbfe6c72320623bd87ddd keymap_BaseApp.xml
+3.1.0 7e1f0ee154e648ca2c57dcbf47ae765bc9d412c76fd8641e693c68d94ef86ae8 keymap_content_reader.xml
+3.1.0 9465fc7d980c43defcec1941215af86873d9038f4e75123e9e2358d22b05f19a keymap_ui_toolbox.xml

@@ -21,7 +21,7 @@ mkdir -p "$output"
 arm-linux-gnueabihf-g++ -DNLS_AUDIO_ONLY -std=c++17 -O2 -shared -fPIC -fno-rtti \
     -D_TIME_BITS=32 -D_FILE_OFFSET_BITS=32 \
     -Wall -Wextra -Werror -mcpu=cortex-a5 -mfpu=vfpv3-d16 -mfloat-abi=hard \
-    -fno-tree-vectorize -nodefaultlibs capture.cpp \
+    -fno-tree-vectorize -nodefaultlibs -Wl,-z,defs capture.cpp \
     "$libraries/libstdc++.so.6" "$libraries/libdl.so.2" \
     "$libraries/libc.so.6" "$libraries/libgcc_s.so.1" -lgcc \
     -o "$output/nls-audio-keys.so"

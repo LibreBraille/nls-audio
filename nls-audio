@@ -41,6 +41,18 @@ check() {
         [ -x "$root/usr/bin/$command" ] || { fail "missing stock $command"; return 1; }
     done
     "$lib/pulse-config" check || return 1
+    # Remember the full check for app launches while this install runs.
+    if [ -d "$run" ]; then stamp > "$run/verified" || rm -f "$run/verified"; fi
+}
+
+# The installed package and binding a full check passed: its checksum list,
+# the adapter, and the apps launcher (the firmware cannot change while running).
+stamp() { (cd "$root/" && sha256sum "$lib/SHA256SUMS" "$adapter" "$apps"); }
+
+# What an app launch needs: a full check since this install started.
+verified() {
+    [ -f "$run/verified" ] && [ ! -L "$run/verified" ] || return 1
+    [ "$(stamp)" = "$(cat "$run/verified")" ]
 }
 
 running() {
@@ -65,8 +77,60 @@ restore_control() {
     [ ! -f "$run/$1" ] || "$mixer" -q -c 0 cset "name=$2" "$(cat "$run/$1")"
 }
 
+mounted_at() {
+    awk -v target="$1" '$5 == target { found=1 } END { exit !found }' "$root/proc/self/mountinfo" 2>/dev/null
+}
+
+# Add keys/*.keys (audio here, speech from nls-speech) to copies of the stock
+# eReader keymaps and bind them over the originals. baker reads the keymaps
+# once at boot. A keymap that is not the pinned stock file, or that the
+# additions do not fit, stays stock; audio does not depend on it.
+bind_keymaps() {
+    firmware=${profile#*:}
+    firmware=${firmware%%_*}
+    [ -d "$lib/keys" ] && [ ! -L "$lib/keys" ] || return 0
+    mkdir -p "$run/keymaps"
+    names=$(cat "$lib"/keys/*.keys 2>/dev/null | awk -F '\t' -v firmware="$firmware" \
+        '$1 == firmware && NF == 5 { print $2 }' | sort -u)
+    for name in $names; do
+        file=keymap_$name.xml
+        live=$root/etc/keymapping/$file
+        copy=$run/keymaps/$file
+        [ -f "$live" ] && [ ! -L "$live" ] || continue
+        if mounted_at "$live"; then
+            grep -qxF "$file" "$run/keymaps/bound" 2>/dev/null ||
+                logger -t nls-audio "$file is already replaced; its keys stay as they are" 2>/dev/null || :
+            continue
+        fi
+        actual=$(sha256sum "$live") || continue
+        grep -qxF "$firmware ${actual%% *} $file" "$lib/keymaps.sha256" || {
+            logger -t nls-audio "$file is not a known stock keymap; its keys stay stock" 2>/dev/null || :
+            continue
+        }
+        cat "$lib"/keys/*.keys | awk -F '\t' -v firmware="$firmware" -v name="$name" \
+            '$1 == firmware && $2 == name && NF == 5 { print $3 "\t" $4 "\t" $5 }' > "$copy.additions"
+        if ! awk -v additions="$copy.additions" -f "$lib/keymap.awk" "$live" > "$copy.new"; then
+            rm -f "$copy.new"
+            logger -t nls-audio "the keys do not fit $file; its keys stay stock" 2>/dev/null || :
+            continue
+        fi
+        mv -f "$copy.new" "$copy"
+        mount --bind "$copy" "$live" && echo "$file" >> "$run/keymaps/bound"
+    done
+}
+
+unbind_keymaps() {
+    [ -f "$run/keymaps/bound" ] || return 0
+    while read -r file; do
+        live=$root/etc/keymapping/$file
+        ! mounted_at "$live" || umount "$live" || { fail "cannot restore $file"; return 1; }
+    done < "$run/keymaps/bound"
+    rm -f "$run/keymaps/bound"
+}
+
 stop() {
     failed=0
+    unbind_keymaps || failed=1
     if [ -f "$run/mounted" ]; then
         if cmp -s "$apps" "$run/apps-wrapper" && umount "$apps"; then
             rm -f "$run/mounted"
@@ -95,7 +159,7 @@ stop() {
         restore_control right 'Mixout Right DAC Right Switch' || failed=1
         [ "$failed" -ne 0 ] || rm -f "$run/audio-saved"
     fi
-    rm -f "$run/worker.pid" "$run/capture.sock"
+    rm -f "$run/worker.pid" "$run/capture.sock" "$run/verified"
     return "$failed"
 }
 
@@ -122,9 +186,14 @@ start() {
     case "$initial_volume" in ''|*[!0-9]*) fail 'invalid initial volume'; return 1;; esac
     [ "$initial_volume" -le 57 ] || { fail 'invalid initial volume'; return 1; }
     export NLS_AUDIO_INITIAL_VOLUME=$initial_volume
+    # 3.1's audio server sets the volume of each output (headset, Bluetooth)
+    # itself; the headphone mixer keeps the level the card's profile gives it.
+    firmware_volume=0
+    [ "$profile" != NLS_eReader:3.1.0_build4432 ] || firmware_volume=1
     headphone_switch=on,on
-    [ "$initial_volume" != 0 ] || headphone_switch=off,off
-    if ! { "$mixer" -q -c 0 cset name='Headphone Volume' "$initial_volume,$initial_volume" &&
+    [ "$initial_volume" != 0 ] || [ "$firmware_volume" = 1 ] || headphone_switch=off,off
+    if ! { { [ "$firmware_volume" = 1 ] ||
+             "$mixer" -q -c 0 cset name='Headphone Volume' "$initial_volume,$initial_volume"; } &&
            "$mixer" -q -c 0 cset name='Headphone Switch' "$headphone_switch" &&
            "$mixer" -q -c 0 cset name='Mixout Left DAC Left Switch' on &&
            "$mixer" -q -c 0 cset name='Mixout Right DAC Right Switch' on; }; then
@@ -133,6 +202,8 @@ start() {
     speech_adapter=
     if [ -x "$root/opt/bin/nls-speech" ]; then
         speech_adapter=$("$root/opt/bin/nls-speech" preload 2>/dev/null) || speech_adapter=
+        # Speech's settings that must be right before the apps read them.
+        [ -z "$speech_adapter" ] || "$root/opt/bin/nls-speech" prepare || :
     fi
     settings_adapter=
     if [ -x "$root/opt/bin/enhanced-speech-settings" ]; then
@@ -142,6 +213,7 @@ start() {
         unset LD_PRELOAD NLS_AUDIO_SYNTHESIZER
         export ALSA_CONFIG_PATH="$lib/alsa.conf"
         export NLS_AUDIO_AMIXER="$mixer"
+        export NLS_AUDIO_FIRMWARE_VOLUME="$firmware_volume"
         if [ -n "$speech_adapter" ]; then
             export NLS_AUDIO_SYNTHESIZER="$root/opt/lib/nls-speech/synthesize"
             export NLS_SPEECH_NORMALIZER="$root/opt/lib/nls-speech/normalize"
@@ -172,11 +244,22 @@ start() {
     preload=$adapter
     [ -z "$speech_adapter" ] || preload=$speech_adapter:$adapter
     [ -z "$settings_adapter" ] || preload=$preload:$settings_adapter
+    # A restart from a running app inherits the chain; keep each adapter once.
     cat > "$run/apps-wrapper" <<EOF
 #!/bin/sh
 export NLS_AUDIO_CAPTURE_PROMPTS=1
 export NLS_AUDIO_CAPTURE_SOCKET="$run/capture.sock"
-export LD_PRELOAD="$preload\${LD_PRELOAD:+:\$LD_PRELOAD}"
+inherited=
+set -f
+IFS=:
+for library in \${LD_PRELOAD:-}; do
+    case ":$preload:" in
+        *":\$library:"*) ;;
+        *) inherited=\${inherited:+\$inherited:}\$library;;
+    esac
+done
+unset IFS
+export LD_PRELOAD="$preload\${inherited:+:\$inherited}"
 exec "$run/stock/S62apps" "\$@"
 EOF
     chmod 755 "$run/apps-wrapper"
@@ -186,6 +269,9 @@ EOF
         rm -f "$run/mounted"
         stop; return 1
     fi
+    bind_keymaps
+    # The check at the top covered this install; app launches reuse it.
+    stamp > "$run/verified" || rm -f "$run/verified"
     trap - EXIT HUP INT TERM
     echo 'Audio ready; restart the reader to load it in all stock apps.'
 }
@@ -193,9 +279,12 @@ EOF
 case "${1:-status}" in
     check) check;;
     preload)
+        # Apps launch with a 5 s limit, several at once at boot: a full check
+        # each time ran past it, and the apps started without speech.
         running || exit 1
-        check >&2
+        verified || check >&2
         printf '%s\n' "$adapter";;
+    verified) running && verified;;
     start) start;;
     restart)
         check
@@ -229,5 +318,5 @@ case "${1:-status}" in
             rm "$hook"
         fi
         echo 'Audio disabled; reboot to unload the adapter from existing apps.';;
-    *) echo 'Usage: nls-audio {status|check|preload|start|stop|enable|disable}' >&2; exit 2;;
+    *) echo 'Usage: nls-audio {status|check|preload|verified|start|stop|enable|disable}' >&2; exit 2;;
 esac
